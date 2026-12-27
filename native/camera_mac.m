@@ -49,6 +49,12 @@ static size_t put_text(NSString *text, uint8_t *out, size_t out_len) {
     return len;
 }
 
+// Nil when it is not UTF-8.
+static NSString *text_from(const uint8_t *utf8, size_t len) {
+    if (!utf8) return nil;
+    return [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+}
+
 static NSString *or_text(NSString *text, NSString *fallback) {
     return text.length > 0 ? text : fallback;
 }
@@ -125,7 +131,9 @@ static GlanceFrame *frame_from_pixel_buffer(CVPixelBufferRef pixels) {
     GlanceFrame *raw;
     bool mirrored;
     float zoom;
+    float aspect; // The shape to crop to; 0 for the whole picture.
     uint64_t generation;
+    uint64_t epoch;
 }
 @end
 
@@ -140,15 +148,30 @@ static uint32_t crop_side(uint32_t raw, float zoom) {
     return side < 2 ? 2 : side;
 }
 
+// The size of the picture that leaves the bridge: the zoomed centre, then the largest part of that
+// with the shape asked for.
+static void look_size(GlanceLook *look, uint32_t *out_w, uint32_t *out_h) {
+    uint32_t w = crop_side(look->raw->w, look->zoom);
+    uint32_t h = crop_side(look->raw->h, look->zoom);
+    const double aspect = look->aspect;
+    if (isfinite(aspect) && aspect > 0) {
+        // To the nearest even side, so the photo is within a pixel of what the window shows.
+        if ((double)w > (double)h * aspect) w = MIN(w, MAX(2u, (uint32_t)lround((double)h * aspect / 2) * 2));
+        else h = MIN(h, MAX(2u, (uint32_t)lround(fmin((double)w / aspect, h) / 2) * 2));
+    }
+    *out_w = w;
+    *out_h = h;
+}
+
 static size_t bytes_needed(uint32_t w, uint32_t h, size_t stride) {
     return stride * (h - 1) + (size_t)w * 4;
 }
 
-// Writes the centre crop, mirrored if asked. `dst` must hold bytes_needed(crop, stride).
+// Writes the centre crop, mirrored if asked. `dst` must hold bytes_needed(look_size, stride).
 static bool draw_look(GlanceLook *look, uint8_t *dst, size_t stride) {
     GlanceFrame *raw = look->raw;
-    uint32_t w = crop_side(raw->w, look->zoom);
-    uint32_t h = crop_side(raw->h, look->zoom);
+    uint32_t w, h;
+    look_size(look, &w, &h);
     size_t row = (size_t)raw->w * 4;
     uint8_t *first = raw->px + (size_t)((raw->h - h) / 2) * row + (size_t)((raw->w - w) / 2) * 4;
     vImage_Buffer from = { .data = first, .height = h, .width = w, .rowBytes = row };
@@ -159,8 +182,9 @@ static bool draw_look(GlanceLook *look, uint8_t *dst, size_t stride) {
 }
 
 static GlanceFrame *picture_from_look(GlanceLook *look) {
-    GlanceFrame *picture = [GlanceFrame frameWithWidth:crop_side(look->raw->w, look->zoom)
-                                                height:crop_side(look->raw->h, look->zoom)];
+    uint32_t w, h;
+    look_size(look, &w, &h);
+    GlanceFrame *picture = [GlanceFrame frameWithWidth:w height:h];
     if (!picture || !draw_look(look, picture->px, (size_t)picture->w * 4)) return nil;
     return picture;
 }
@@ -639,7 +663,11 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     NSString *_activeID; // May name a camera that was unplugged.
     NSArray *_deviceObservers;
 
+    uint32_t _permission; // As last read; see permissionStatus.
+    id _activeObserver;
+
     GlanceFrame *_raw;
+    uint64_t _rawEpoch; // The epoch `_raw` was made in.
     GlanceFrame *_lastPhoto; // The picture last given by capturePNG, for the thumbnail.
     uint64_t _generation;
     bool _mirrored;
@@ -689,8 +717,11 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 
 - (void)teardown {
     os_unfair_lock_lock(&_lock);
-    NSArray *observers = _deviceObservers;
+    NSMutableArray *observers = [NSMutableArray array];
+    if (_deviceObservers) [observers addObjectsFromArray:_deviceObservers];
+    if (_activeObserver) [observers addObject:_activeObserver];
     _deviceObservers = nil;
+    _activeObserver = nil;
     _wantRunning = false;
     _epoch++;
     _raw = nil;
@@ -843,10 +874,17 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     NSString *uid = _activeID;
     _wantRunning = true;
     _lastError = nil;
+    [self dropPictureLocked];
     [self setStateLocked:GLANCE_CAM_SESSION_STARTING];
     dispatch_async(_sessionQueue, ^{
         [self runSessionWithDevice:uid epoch:epoch];
     });
+}
+
+// The picture belongs to a camera that is gone, so nothing may show or save it again.
+- (void)dropPictureLocked {
+    _raw = nil;
+    _frozen = false;
 }
 
 // Takes a new epoch and turns the camera off, unless a later start gets there first.
@@ -866,11 +904,21 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     os_unfair_lock_unlock(&_lock);
 }
 
-- (void)discardSession {
+- (void)forgetSessionObservers {
     for (id observer in _sessionObservers) [NSNotificationCenter.defaultCenter removeObserver:observer];
     _sessionObservers = nil;
+}
+
+// Never called between beginConfiguration and commitConfiguration, where stopRunning throws.
+- (void)discardSession {
+    [self forgetSessionObservers];
     [_output setSampleBufferDelegate:nil queue:NULL];
-    if (_session.isRunning) [_session stopRunning];
+    @try {
+        if (_session.isRunning) [_session stopRunning];
+    } @catch (NSException *exception) {
+        // Letting go of the session below turns the camera off too.
+        NSLog(@"Glance: the camera session did not stop: %@", exception.reason);
+    }
     _session = nil;
     _output = nil;
     _sink = nil;
@@ -882,6 +930,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     if (current) {
         _wantRunning = false;
         _lastError = [text copy];
+        [self dropPictureLocked];
         [self endLocked];
         [self setStateLocked:GLANCE_CAM_SESSION_ERROR];
     }
@@ -900,7 +949,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
             }
             if (problem) [self failEpoch:epoch text:problem];
         } @catch (NSException *exception) {
-            // The session may be stuck inside beginConfiguration, so it cannot be used again.
+            // The configuration was committed on the way here, but the session is in an unknown state.
             [self discardSession];
             [self failEpoch:epoch text:or_text(exception.reason, @"The camera did not start.")];
         }
@@ -914,91 +963,106 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
     if (!input) return or_text(error.localizedDescription, @"The camera could not be opened.");
 
-    if (!_session) {
-        _session = [[AVCaptureSession alloc] init];
-        [self observeSession:_session];
-    }
+    if (!_session) _session = [[AVCaptureSession alloc] init];
+    return [self useInput:input ofDevice:device epoch:epoch];
+}
+
+// Gives `_session` its new input. The configuration is always committed, also when AVFoundation
+// throws halfway: stopRunning throws NSGenericException inside an open one.
+- (NSString *)useInput:(AVCaptureDeviceInput *)input ofDevice:(AVCaptureDevice *)device epoch:(uint64_t)epoch {
+    // What the last camera still has to say must not be taken for news of this one.
+    [self forgetSessionObservers];
+    AVCaptureSession *session = _session;
     NSString *problem = nil;
-    [_session beginConfiguration];
-    for (AVCaptureInput *old in _session.inputs) [_session removeInput:old];
-    // Every camera supports High. The last camera's preset could refuse this one.
-    _session.sessionPreset = AVCaptureSessionPresetHigh;
-    if ([_session canAddInput:input]) {
-        [_session addInput:input];
-        for (AVCaptureSessionPreset preset in @[ AVCaptureSessionPreset1920x1080, AVCaptureSessionPreset1280x720 ]) {
-            if ([device supportsAVCaptureSessionPreset:preset] && [_session canSetSessionPreset:preset]) {
-                _session.sessionPreset = preset;
-                break;
+    BOOL configuring = NO;
+    @try {
+        [session beginConfiguration];
+        configuring = YES;
+        for (AVCaptureInput *old in session.inputs) [session removeInput:old];
+        // Every camera supports High. The last camera's preset could refuse this one.
+        session.sessionPreset = AVCaptureSessionPresetHigh;
+        if ([session canAddInput:input]) {
+            [session addInput:input];
+            for (AVCaptureSessionPreset preset in @[ AVCaptureSessionPreset1920x1080, AVCaptureSessionPreset1280x720 ]) {
+                if ([device supportsAVCaptureSessionPreset:preset] && [session canSetSessionPreset:preset]) {
+                    session.sessionPreset = preset;
+                    break;
+                }
+            }
+        } else {
+            problem = @"The camera could not be added.";
+        }
+        if (!_output) {
+            AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
+            output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+            output.alwaysDiscardsLateVideoFrames = YES;
+            if ([session canAddOutput:output]) {
+                [session addOutput:output];
+                _output = output;
+            } else {
+                problem = @"The camera gives no video.";
             }
         }
-    } else {
-        problem = @"The camera could not be added.";
-    }
-    if (!_output) {
-        AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
-        output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
-        output.alwaysDiscardsLateVideoFrames = YES;
-        if ([_session canAddOutput:output]) {
-            [_session addOutput:output];
-            _output = output;
-        } else {
-            problem = @"The camera gives no video.";
+        _sink = [[GlanceFrameSink alloc] initWithCamera:self epoch:epoch];
+        [_output setSampleBufferDelegate:_sink queue:_captureQueue];
+        // Mirroring is ours to do; some cameras would otherwise mirror by themselves.
+        AVCaptureConnection *connection = [_output connectionWithMediaType:AVMediaTypeVideo];
+        if (connection.isVideoMirroringSupported) {
+            connection.automaticallyAdjustsVideoMirroring = NO;
+            connection.videoMirrored = NO;
         }
+    } @finally {
+        if (configuring) [session commitConfiguration];
     }
-    _sink = [[GlanceFrameSink alloc] initWithCamera:self epoch:epoch];
-    [_output setSampleBufferDelegate:_sink queue:_captureQueue];
-    // Mirroring is ours to do; some cameras would otherwise mirror by themselves.
-    AVCaptureConnection *connection = [_output connectionWithMediaType:AVMediaTypeVideo];
-    if (connection.isVideoMirroringSupported) {
-        connection.automaticallyAdjustsVideoMirroring = NO;
-        connection.videoMirrored = NO;
-    }
-    [_session commitConfiguration];
+    [self observeSession:session epoch:epoch];
     return problem;
 }
 
-- (void)observeSession:(AVCaptureSession *)session {
+// One session serves every camera in turn, so the notifications of each run carry its epoch.
+- (void)observeSession:(AVCaptureSession *)session epoch:(uint64_t)epoch {
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     __weak GlanceCamera *weak = self;
     _sessionObservers = @[
         [center addObserverForName:AVCaptureSessionRuntimeErrorNotification object:session queue:nil usingBlock:^(NSNotification *note) {
             NSError *error = note.userInfo[AVCaptureSessionErrorKey];
-            [weak sessionBroke:or_text(error.localizedDescription, @"The camera stopped working.")];
+            NSString *text = or_text(error.localizedDescription, @"The camera stopped working.");
+            [weak heardFrom:note.object epoch:epoch then:^(GlanceCamera *camera) { [camera failEpoch:epoch text:text]; }];
         }],
         [center addObserverForName:AVCaptureSessionWasInterruptedNotification object:session queue:nil usingBlock:^(NSNotification *note) {
-            (void)note;
-            [weak sessionInterrupted];
+            [weak heardFrom:note.object epoch:epoch then:^(GlanceCamera *camera) { [camera interruptEpoch:epoch]; }];
         }],
         [center addObserverForName:AVCaptureSessionInterruptionEndedNotification object:session queue:nil usingBlock:^(NSNotification *note) {
-            (void)note;
-            [weak sessionResumed];
+            [weak heardFrom:note.object epoch:epoch then:^(GlanceCamera *camera) { [camera resumeEpoch:epoch]; }];
         }],
     ];
 }
 
-- (void)sessionBroke:(NSString *)text {
-    os_unfair_lock_lock(&_lock);
-    uint64_t epoch = _epoch;
-    os_unfair_lock_unlock(&_lock);
-    [self failEpoch:epoch text:text];
+// Runs `act` on _sessionQueue, after any switch already queued, and only if `session` is still the
+// one in use and still on the run it was heard from.
+- (void)heardFrom:(AVCaptureSession *)session epoch:(uint64_t)epoch then:(void (^)(GlanceCamera *camera))act {
+    dispatch_async(_sessionQueue, ^{
+        if (session && session == self->_session && [self isCurrent:epoch]) act(self);
+    });
 }
 
 // Another process holds the camera. The next frame makes it RUNNING again.
-- (void)sessionInterrupted {
+- (void)interruptEpoch:(uint64_t)epoch {
     os_unfair_lock_lock(&_lock);
-    if (!_demo && _state == GLANCE_CAM_SESSION_RUNNING) [self setStateLocked:GLANCE_CAM_SESSION_STARTING];
+    if (!_demo && _epoch == epoch && _state == GLANCE_CAM_SESSION_RUNNING) [self setStateLocked:GLANCE_CAM_SESSION_STARTING];
     os_unfair_lock_unlock(&_lock);
 }
 
-- (void)sessionResumed {
+// On _sessionQueue.
+- (void)resumeEpoch:(uint64_t)epoch {
     os_unfair_lock_lock(&_lock);
-    uint64_t epoch = _epoch;
-    bool live = !_demo && [self isLiveLocked];
+    bool live = !_demo && _epoch == epoch && [self isLiveLocked];
     os_unfair_lock_unlock(&_lock);
-    if (!live) return;
-    dispatch_async(_sessionQueue, ^{
-        if ([self isCurrent:epoch] && !self->_session.isRunning) [self->_session startRunning];
-    });
+    if (!live || _session.isRunning) return;
+    @try {
+        [_session startRunning];
+    } @catch (NSException *exception) {
+        [self failEpoch:epoch text:or_text(exception.reason, @"The camera did not start.")];
+    }
 }
 
 - (void)receivePixels:(CVPixelBufferRef)pixels epoch:(uint64_t)epoch {
@@ -1030,6 +1094,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 
 - (void)showLocked:(GlanceFrame *)frame {
     _raw = frame;
+    _rawEpoch = _epoch;
     [self pictureChangedLocked];
 }
 
@@ -1042,6 +1107,16 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 
 - (uint32_t)permissionStatus {
     if (self.isDemo) return GLANCE_CAM_PERMISSION_AUTHORIZED;
+    uint32_t now = [self readPermission];
+    os_unfair_lock_lock(&_lock);
+    _permission = now;
+    os_unfair_lock_unlock(&_lock);
+    if (now != GLANCE_CAM_PERMISSION_AUTHORIZED) [self observeReturns];
+    return now;
+}
+
+// Asks the system, without a prompt.
+- (uint32_t)readPermission {
     // Without the text the app can never be allowed; request_permission says why.
     if (!has_usage_text()) return GLANCE_CAM_PERMISSION_NOT_DETERMINED;
     switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]) {
@@ -1051,6 +1126,43 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
         case AVAuthorizationStatusAuthorized: return GLANCE_CAM_PERMISSION_AUTHORIZED;
     }
     return GLANCE_CAM_PERMISSION_DENIED;
+}
+
+// macOS says nothing when the switch in System Settings moves, so look again whenever the person
+// comes back to Glance.
+- (void)observeReturns {
+    os_unfair_lock_lock(&_lock);
+    bool wanted = !_closed && !_activeObserver;
+    os_unfair_lock_unlock(&_lock);
+    if (!wanted) return;
+
+    __weak GlanceCamera *weak = self;
+    id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
+                                                                 object:nil
+                                                                  queue:NSOperationQueue.mainQueue
+                                                             usingBlock:^(NSNotification *note) {
+        (void)note;
+        [weak recheckPermission];
+    }];
+    os_unfair_lock_lock(&_lock);
+    bool kept = !_closed && !_activeObserver;
+    if (kept) _activeObserver = observer;
+    os_unfair_lock_unlock(&_lock);
+    if (!kept) [NSNotificationCenter.defaultCenter removeObserver:observer];
+}
+
+- (void)recheckPermission {
+    os_unfair_lock_lock(&_lock);
+    bool waiting = !_closed && !_demo && _permission != GLANCE_CAM_PERMISSION_AUTHORIZED;
+    os_unfair_lock_unlock(&_lock);
+    if (!waiting) return;
+    uint32_t now = [self readPermission];
+    os_unfair_lock_lock(&_lock);
+    if (!_demo && now != _permission) {
+        _permission = now;
+        [self raiseLocked:GLANCE_CAM_EVENT_PERMISSION];
+    }
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (int32_t)requestPermission {
@@ -1089,11 +1201,12 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     return [self indexLocked:_activeID];
 }
 
-- (int32_t)activeIndex {
+// Nil when the selected camera is not in the list.
+- (NSString *)activeDeviceID {
     os_unfair_lock_lock(&_lock);
-    int32_t at = [self activeIndexLocked];
+    NSString *uid = [self activeIndexLocked] >= 0 ? _activeID : nil;
     os_unfair_lock_unlock(&_lock);
-    return at;
+    return uid;
 }
 
 - (uint32_t)deviceCount {
@@ -1141,6 +1254,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
             // An unplugged camera reports ERROR or nothing first, depending on the driver.
             bool lost = _activeID && ([self isLiveLocked] || (gone && [gone isEqualToString:_activeID] && _state == GLANCE_CAM_SESSION_ERROR));
             if (lost) {
+                [self dropPictureLocked];
                 [self endLocked];
                 _wantRunning = true;
                 [self setStateLocked:GLANCE_CAM_SESSION_DISCONNECTED];
@@ -1196,20 +1310,24 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     });
 }
 
-- (int32_t)selectDevice:(uint32_t)index {
+- (int32_t)selectDeviceWithID:(NSString *)uid {
     if (!self.isDemo && !has_usage_text()) return GLANCE_CAM_ERR_NO_USAGE_TEXT;
     os_unfair_lock_lock(&_lock);
     int32_t result = GLANCE_CAM_ERR_NO_DEVICE;
-    if (index < _devices.count) {
+    if ([self indexLocked:uid] >= 0) {
         result = GLANCE_CAM_OK;
         _frozen = false;
-        NSString *uid = _devices[index].uid;
         bool same = [uid isEqualToString:_activeID];
         if (!same) {
-            _activeID = uid;
+            _activeID = [uid copy];
+            [self dropPictureLocked];
             [self raiseLocked:GLANCE_CAM_EVENT_DEVICES];
         }
         if (!_demo && _wantRunning && (!same || ![self isLiveLocked])) [self beginLocked];
+        if (_demo && !same) {
+            _epoch++;
+            if (_state == GLANCE_CAM_SESSION_RUNNING) [self setStateLocked:GLANCE_CAM_SESSION_STARTING];
+        }
     }
     os_unfair_lock_unlock(&_lock);
     return result;
@@ -1257,6 +1375,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     look->mirrored = _mirrored;
     look->zoom = _zoom;
     look->generation = _generation;
+    look->epoch = _rawEpoch;
     os_unfair_lock_unlock(&_lock);
     return look->raw ? look : nil;
 }
@@ -1268,12 +1387,17 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     return generation;
 }
 
-- (NSData *)capturePNGWithPicture:(GlanceFrame **)out_picture result:(int32_t *)out_result {
+- (NSData *)capturePNGOfEpoch:(uint64_t)epoch aspect:(float)aspect picture:(GlanceFrame **)out_picture result:(int32_t *)out_result {
     GlanceLook *look = self.look;
     if (!look) {
         *out_result = GLANCE_CAM_ERR_NO_FRAME;
         return nil;
     }
+    if (look->epoch != epoch || ![self isCurrent:epoch]) {
+        *out_result = GLANCE_CAM_ERR_STALE;
+        return nil;
+    }
+    look->aspect = aspect;
     GlanceFrame *picture = picture_from_look(look);
     NSData *png = picture ? png_from_picture(picture) : nil;
     if (!picture || !png) {
@@ -1323,12 +1447,13 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 - (void)setDemo:(bool)demo {
     os_unfair_lock_lock(&_lock);
     if (_demo != demo && !_closed) {
-        if (!_demo && [self isLiveLocked]) [self endLocked];
-        _epoch++;
+        // One new epoch for the whole change. A second one would make the teardown queued by
+        // endLocked look stale, and the hardware would stay on.
+        if (demo) [self endLocked];
+        else _epoch++;
         _demo = demo;
         _wantRunning = false;
-        _frozen = false;
-        _raw = nil;
+        [self dropPictureLocked];
         _lastPhoto = nil;
         _lastError = nil;
         _devices = demo ? demo_devices() : @[];
@@ -1346,7 +1471,11 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     GlanceFrame *frame = render_demo(w, h, t_ns);
     if (!frame) return [self failWith:@"The demo picture could not be drawn."];
     os_unfair_lock_lock(&_lock);
-    if (_demo && !_closed && !_frozen) [self showLocked:frame];
+    if (_demo && !_closed && !_frozen) {
+        // After a switch, as with real cameras, the first frame says that the camera is on.
+        if (_state == GLANCE_CAM_SESSION_STARTING) [self setStateLocked:GLANCE_CAM_SESSION_RUNNING];
+        [self showLocked:frame];
+    }
     os_unfair_lock_unlock(&_lock);
     return GLANCE_CAM_OK;
 }
@@ -1498,17 +1627,16 @@ size_t glance_cam_device_name(uint64_t cam, uint32_t index, uint8_t *out, size_t
     }
 }
 
-int32_t glance_cam_active_device_index(uint64_t cam) {
+size_t glance_cam_active_device_id(uint64_t cam, uint8_t *out, size_t out_len) {
     @autoreleasepool {
-        GlanceCamera *camera = camera_for(cam);
-        return camera ? [camera activeIndex] : -1;
+        return put_text([camera_for(cam) activeDeviceID], out, out_len);
     }
 }
 
-int32_t glance_cam_select_device(uint64_t cam, uint32_t index) {
+int32_t glance_cam_select_device_by_id(uint64_t cam, const uint8_t *id, size_t id_len) {
     @autoreleasepool {
         GlanceCamera *camera = camera_for(cam);
-        return camera ? [camera selectDevice:index] : GLANCE_CAM_ERR_INVALID;
+        return camera ? [camera selectDeviceWithID:text_from(id, id_len)] : GLANCE_CAM_ERR_INVALID;
     }
 }
 
@@ -1551,36 +1679,41 @@ int32_t glance_cam_frame_dims(uint64_t cam, uint32_t *out_w, uint32_t *out_h) {
         if (!camera) return GLANCE_CAM_ERR_INVALID;
         GlanceLook *look = [camera look];
         if (!look) return GLANCE_CAM_ERR_NO_FRAME;
-        put_u32(out_w, crop_side(look->raw->w, look->zoom));
-        put_u32(out_h, crop_side(look->raw->h, look->zoom));
+        uint32_t w, h;
+        look_size(look, &w, &h);
+        put_u32(out_w, w);
+        put_u32(out_h, h);
         return GLANCE_CAM_OK;
     }
 }
 
 int32_t glance_cam_copy_frame_bgra(uint64_t cam, uint8_t *dst, size_t dst_len, uint32_t stride,
-                                   uint32_t *out_w, uint32_t *out_h, uint64_t *out_generation) {
+                                   uint32_t *out_w, uint32_t *out_h, uint64_t *out_generation,
+                                   uint64_t *out_epoch) {
     put_u32(out_w, 0);
     put_u32(out_h, 0);
     put_u64(out_generation, 0);
+    put_u64(out_epoch, 0);
     @autoreleasepool {
         GlanceCamera *camera = camera_for(cam);
         if (!camera) return GLANCE_CAM_ERR_INVALID;
         GlanceLook *look = [camera look];
         if (!look) return GLANCE_CAM_ERR_NO_FRAME;
-        uint32_t w = crop_side(look->raw->w, look->zoom);
-        uint32_t h = crop_side(look->raw->h, look->zoom);
+        uint32_t w, h;
+        look_size(look, &w, &h);
         size_t row = stride == 0 ? (size_t)w * 4 : stride;
         if (row % 4 != 0 || row < (size_t)w * 4) return GLANCE_CAM_ERR_INVALID;
         put_u32(out_w, w);
         put_u32(out_h, h);
         put_u64(out_generation, look->generation);
+        put_u64(out_epoch, look->epoch);
         if (!dst || dst_len < bytes_needed(w, h, row)) return GLANCE_CAM_ERR_BUFFER_TOO_SMALL;
         return draw_look(look, dst, row) ? GLANCE_CAM_OK : [camera failWith:@"The picture could not be copied."];
     }
 }
 
-int32_t glance_cam_capture_png(uint64_t cam, uint64_t *out_token, uint64_t *out_len,
-                               uint32_t *out_w, uint32_t *out_h) {
+int32_t glance_cam_capture_png(uint64_t cam, uint64_t epoch, float aspect, uint64_t *out_token,
+                               uint64_t *out_len, uint32_t *out_w, uint32_t *out_h) {
     put_u64(out_token, 0);
     put_u64(out_len, 0);
     put_u32(out_w, 0);
@@ -1591,7 +1724,7 @@ int32_t glance_cam_capture_png(uint64_t cam, uint64_t *out_token, uint64_t *out_
         if (!camera) return GLANCE_CAM_ERR_INVALID;
         GlanceFrame *picture = nil;
         int32_t result = GLANCE_CAM_ERR_FAILED;
-        NSData *png = [camera capturePNGWithPicture:&picture result:&result];
+        NSData *png = [camera capturePNGOfEpoch:epoch aspect:aspect picture:&picture result:&result];
         if (!png) return result;
         GlancePhoto *photo = [[GlancePhoto alloc] init];
         photo->bytes = png;
@@ -1667,6 +1800,22 @@ size_t glance_cam_local_timestamp(uint8_t *out, size_t out_len) {
     size_t len = strftime(text, sizeof text, "%Y-%m-%d-%H%M%S", &local);
     if (len > 0 && out && out_len >= len) memcpy(out, text, len);
     return len;
+}
+
+int32_t glance_cam_trash_file(const uint8_t *path, size_t path_len) {
+    @autoreleasepool {
+        NSString *text = text_from(path, path_len);
+        if (text.length == 0) return EINVAL;
+        NSError *error = nil;
+        if ([NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:text] resultingItemURL:NULL error:&error]) return 0;
+        for (NSError *cause = error; cause; cause = cause.userInfo[NSUnderlyingErrorKey]) {
+            if ([cause.domain isEqualToString:NSPOSIXErrorDomain] && cause.code > 0) return (int32_t)cause.code;
+            if (![cause.domain isEqualToString:NSCocoaErrorDomain]) continue;
+            if (cause.code == NSFileNoSuchFileError || cause.code == NSFileReadNoSuchFileError) return ENOENT;
+            if (cause.code == NSFileWriteNoPermissionError) return EACCES;
+        }
+        return EIO;
+    }
 }
 
 void glance_cam_play_shutter_sound(uint64_t cam) {

@@ -143,8 +143,8 @@ pub fn FramingGuide.label(g: FramingGuide) -> str {
     match g { .Off => "Off", .Thirds => "Thirds", .EyeLine => "Eye line" }
 }
 
-/// `.Fill` covers the window and crops; `.Fit` shows the whole picture with bars. Screen only:
-/// a saved photo is always the whole mirrored and zoomed picture.
+/// `.Fill` covers the window and crops; `.Fit` shows the whole picture with bars. A saved photo is
+/// what the window shows, without the bars.
 @derive(Copy, Eq, Show)
 pub enum AspectMode { Fill, Fit }
 
@@ -163,6 +163,30 @@ pub fn AspectMode.feed_size(a: AspectMode, src_w: u32, src_h: u32, view_w: f32, 
         .Fit => if kx < ky { kx } else { ky }
     }
     (w * k, h * k)
+}
+
+/// A rectangle in the window, in points.
+@derive(Copy, Eq, Show)
+pub struct Area {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// The part of the window that shows the picture, and so what a photo holds: all of it in `.Fill`,
+/// between the bars in `.Fit`. Empty without a picture.
+pub fn AspectMode.photo_area(a: AspectMode, src_w: u32, src_h: u32, view_w: f32, view_h: f32) -> Area {
+    let (feed_w, feed_h) = a.feed_size(src_w, src_h, view_w, view_h)
+    let w = std.num.min<f32>(feed_w, view_w)
+    let h = std.num.min<f32>(feed_h, view_h)
+    Area { x: (view_w - w) * 0.5, y: (view_h - h) * 0.5, w, h }
+}
+
+/// The width / height to crop a photo to so that it holds what the window shows; 0 for no crop.
+pub fn AspectMode.crop_aspect(a: AspectMode, view_w: f32, view_h: f32) -> f32 {
+    if a is .Fit || !(view_w > 0.0) || !(view_h > 0.0) { return 0.0 }
+    view_w / view_h
 }
 
 /// NaN gives `ZOOM_MIN`.
@@ -188,6 +212,7 @@ pub fn CameraStatus.is_live(c: CameraStatus) -> bool { c is .Live }
 
 @derive(Eq, Show)
 pub struct CameraDevice {
+    /// macOS's unique id. The only safe way to name a camera: its place in the list changes.
     pub id: str
     pub name: str
 }
@@ -239,10 +264,13 @@ pub struct AppState {
     // Camera, as last reported by `glance.live`.
     pub status: CameraStatus = .Starting
     pub devices: Vec<CameraDevice> = []
-    pub active_device: Option<u32> = .None
-    /// The size of the picture in `FEED_SLOT`; 0 x 0 until the first upload.
+    /// The `CameraDevice.id` in use, which is always in `devices`.
+    pub active_device: Option<str> = .None
+    /// The size of the picture in `FEED_SLOT`; 0 x 0 until the camera in use delivers its first.
     pub feed_w: u32 = 0
     pub feed_h: u32 = 0
+    /// The camera epoch that picture came from.
+    pub feed_epoch: u64 = 0
 
     // Picture.
     /// true: natural mirror. false: True View, as others see you. Photos match the screen.
@@ -255,7 +283,6 @@ pub struct AppState {
 
     // Window and sound.
     pub pinned: bool = false
-    pub hidden_from_share: bool = false
     pub muted: bool = false
 
     // Taking a photo.
@@ -270,6 +297,8 @@ pub struct AppState {
     pub last_photo: Option<CapturedPhoto> = .None
     pub thumb: Option<Thumb> = .None
     pub preview_open: bool = false
+    /// Delete was pressed once; the next press deletes.
+    pub confirm_delete: bool = false
 
     // Interface.
     pub popover: Popover = .None
@@ -282,6 +311,13 @@ pub struct AppState {
 }
 
 pub fn AppState.new(now_ns: u64) -> AppState { AppState { now_ns, last_activity_ns: now_ns } }
+
+/// Where the camera in use is in `s.devices`.
+pub fn AppState.active_index(s: AppState) -> Option<u64> {
+    let .Some(id) = s.active_device else { return .None }
+    for i in 0..s.devices.len() { if s.devices[i].id == id { return .Some(i) } }
+    .None
+}
 
 /// The flash overlay's opacity: 1 at the shutter, easing out to 0 after `FLASH_NS`.
 pub fn AppState.flash_opacity(s: AppState) -> f32 {
@@ -326,7 +362,7 @@ pub enum Msg {
     EditCustomTimer
     /// The field's new text, kept as typed.
     CustomTimerText { text: str }
-    /// + and - in the custom timer.
+    /// + and - in the custom timer. Starts editing, so that Return sets the timer.
     CustomTimerStep { delta: i32 }
     /// Uses the draft, clamped to 1..=60, as the timer.
     CommitCustomTimer
@@ -352,15 +388,14 @@ pub enum Msg {
     // Window and sound.
     /// P
     TogglePin
-    /// H
-    ToggleHideFromShare
     /// S
     ToggleMute
 
     // Cameras.
     /// C
     NextCamera
-    SelectCamera { index: u32 }
+    /// By `CameraDevice.id`.
+    SelectCamera { id: str }
     RefreshCameras
     /// Tries the camera again after an error or a disconnect.
     RetryCamera
@@ -372,7 +407,8 @@ pub enum Msg {
     ClosePopover
     /// ?
     ToggleShortcuts
-    /// Escape. Ends one thing: countdown, custom timer edit, popover, shortcuts, preview, then freeze.
+    /// Escape. Ends one thing: countdown, custom timer edit, popover, shortcuts, the question about
+    /// deleting, preview, then freeze.
     Escape
 
     // The last photo.
@@ -382,17 +418,19 @@ pub enum Msg {
     CopyPhoto
     RevealPhoto
     SavePhotoAs
+    /// The first press asks, the second moves the photo to the Trash. Any other action takes the
+    /// question back.
     DeletePhoto
 
     // Reports from `glance.live`.
     CameraStatusChanged { status: CameraStatus }
-    DevicesChanged { devices: Vec<CameraDevice>, active: Option<u32> }
-    /// New pixels are in `FEED_SLOT`.
-    FeedUploaded { width: u32, height: u32 }
+    DevicesChanged { devices: Vec<CameraDevice>, active: Option<str> }
+    /// New pixels, from camera epoch `epoch`, are in `FEED_SLOT`.
+    FeedUploaded { width: u32, height: u32, epoch: u64 }
     /// The photo is on disk. The live picture stays; the thumbnail opens the preview.
     PhotoSaved { photo: CapturedPhoto, thumb: Option<Thumb> }
     PhotoFailed { message: str }
-    /// The file is gone and its texture released.
+    /// The file is in the Trash and its texture released.
     PhotoDeleted
     ShowToast { message: str, kind: ToastKind }
 
@@ -406,16 +444,16 @@ pub enum SideEffect {
     SetFrozen { on: bool }
     SetZoom { zoom: f32 }
     SetPinned { on: bool }
-    SetHiddenFromShare { on: bool }
 
-    SelectCamera { index: u32 }
+    SelectCamera { id: str }
     RefreshCameras
     /// Ask for permission if macOS never has, then start; report through `.CameraStatusChanged`.
     RetryCamera
     OpenPrivacySettings
 
-    /// Encode, write and upload the thumbnail; answer `.PhotoSaved` or `.PhotoFailed`.
-    CapturePhoto
+    /// Encode the picture of camera epoch `epoch` as the window shows it, write it and upload the
+    /// thumbnail; answer `.PhotoSaved` or `.PhotoFailed`. Taken back if the camera goes first.
+    CapturePhoto { epoch: u64 }
     /// Never pushed while muted.
     PlayShutter
     /// Never pushed while muted.
@@ -427,7 +465,7 @@ pub enum SideEffect {
     RevealPhoto { path: str }
     /// Ask where, then copy the file there.
     SavePhotoAs { path: str, file_name: str }
-    /// Delete the file and release its texture; answer `.PhotoDeleted`.
+    /// Move the file to the Trash and release its texture; answer `.PhotoDeleted`.
     DeletePhoto { path: str }
 
     Quit

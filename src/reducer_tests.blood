@@ -1,9 +1,11 @@
 namespace glance.reducer
 
 const T0: u64 = 100_000_000_000
+/// The epoch of the picture on screen in `live()`.
+const EPOCH: u64 = 4
 
 fn live() -> glance.AppState {
-    glance.AppState { status: .Live, feed_w: 1280, feed_h: 720, ..glance.AppState.new(T0) }
+    glance.AppState { status: .Live, feed_w: 1280, feed_h: 720, feed_epoch: EPOCH, ..glance.AppState.new(T0) }
 }
 
 fn photo() -> glance.CapturedPhoto {
@@ -26,7 +28,12 @@ fn toast_text(s: glance.AppState) -> str { if s.toast is .Some(t) { t.message.cl
 
 fn aligned() -> glance.SideEffect { .Haptic { kind: ui.HAPTIC_ALIGNMENT } }
 fn level() -> glance.SideEffect { .Haptic { kind: ui.HAPTIC_LEVEL_CHANGE } }
-fn shot() -> Vec<glance.SideEffect> { [.Haptic { kind: ui.HAPTIC_GENERIC }, .PlayShutter, .CapturePhoto] }
+fn shot() -> Vec<glance.SideEffect> { [.Haptic { kind: ui.HAPTIC_GENERIC }, .PlayShutter, .CapturePhoto { epoch: EPOCH }] }
+
+fn takes_photo(work: Vec<glance.SideEffect>) -> bool {
+    for effect in work { if effect is .CapturePhoto { return true } }
+    false
+}
 
 fn counting(preset: glance.TimerPreset) -> glance.AppState {
     let s = live()
@@ -64,7 +71,7 @@ test "every preset counts its own length and then shoots once" {
         let _ = send(mut s, .Shutter)
         assert s.countdown.is_some() && !s.capturing
         let ms = p.secs().to_u64() * 1000
-        assert !at(mut s, ms - 1).contains(.CapturePhoto)
+        assert !takes_photo(at(mut s, ms - 1))
         assert s.countdown.is_some()
         assert at(mut s, ms) == shot()
         assert s.countdown.is_none() && s.capturing
@@ -117,7 +124,7 @@ test "mute silences the shutter and the ticks but not the haptics" {
     s.timer = .Sec3
     assert send(mut s, .Shutter) == [aligned()]
     assert at(mut s, 1000) == [aligned()]
-    assert at(mut s, 3000) == [.Haptic { kind: ui.HAPTIC_GENERIC }, .CapturePhoto]
+    assert at(mut s, 3000) == [.Haptic { kind: ui.HAPTIC_GENERIC }, .CapturePhoto { epoch: EPOCH }]
     let _ = send(mut s, .ToggleMute)
     assert !s.muted && toast_text(s) == "Sound on"
 }
@@ -204,6 +211,39 @@ test "cancelling the custom timer keeps the old one" {
     assert !s.timer_draft.editing && s.timer == .Sec7 && s.popover == .Timer
 }
 
+test "a custom time that was not set is forgotten, however the editor closes" {
+    let closings: [str; 6] = ["cancel", "escape", "outside", "toggle", "camera", "shortcuts"]
+    for committed in [15u32, 20, 0] {
+        for closing in closings {
+            let s = live()
+            if committed > 0 { s.timer = .Custom { secs: committed } }
+            let _ = send(mut s, .EditCustomTimer)
+            let _ = send(mut s, .CustomTimerText { text: "42" })
+            let _ = send(mut s, match closing {
+                "cancel" => .CancelCustomTimer
+                "escape" => .Escape
+                "outside" => .ClosePopover
+                "toggle" => .TogglePopover { popover: .Timer }
+                "camera" => .TogglePopover { popover: .Camera }
+                _ => .ToggleShortcuts
+            })
+            let secs = if committed > 0 { committed } else { glance.CUSTOM_TIMER_DEFAULT_SECS }
+            assert s.timer_draft == glance.TimerDraft { editing: false, text: "$secs", secs }
+        }
+    }
+}
+
+test "the stepper starts editing, so Return sets the time it shows" {
+    let s = live()
+    s.timer = .Custom { secs: 20 }
+    let _ = send(mut s, .SetTimer { preset: .Custom { secs: 20 } })
+    let _ = send(mut s, .TogglePopover { popover: .Timer })
+    let _ = send(mut s, .CustomTimerStep { delta: 1 })
+    assert s.timer_draft == glance.TimerDraft { editing: true, text: "21", secs: 21 }
+    let _ = send(mut s, .CommitCustomTimer)
+    assert s.timer == .Custom { secs: 21 } && s.timer_draft == glance.TimerDraft { editing: false, text: "21", secs: 21 }
+}
+
 test "a custom preset is clamped" {
     let s = live()
     let _ = send(mut s, .SetTimer { preset: .Custom { secs: 600 } })
@@ -280,44 +320,113 @@ test "zoom is clamped, steps exactly and reads well" {
 
 // ---- Window and cameras ----
 
-test "pin and hide from screen share" {
+test "pin" {
     let s = live()
     assert send(mut s, .TogglePin) == [.SetPinned { on: true }, level()]
     assert s.pinned && toast_text(s) == "Pinned on top"
     assert send(mut s, .TogglePin) == [.SetPinned { on: false }, level()]
     assert toast_text(s) == "Unpinned"
-    assert send(mut s, .ToggleHideFromShare) == [.SetHiddenFromShare { on: true }, level()]
-    assert s.hidden_from_share && toast_text(s) == "Hidden from screen share"
-    assert send(mut s, .ToggleHideFromShare) == [.SetHiddenFromShare { on: false }, level()]
-    assert toast_text(s) == "Visible in screen share"
 }
 
 test "next camera cycles and needs more than one" {
     let s = live()
     assert send(mut s, .NextCamera).is_empty()
     assert toast_text(s) == "No other cameras found"
-    let _ = send(mut s, .DevicesChanged { devices: [camera("A"), camera("B")], active: .Some(0) })
-    assert send(mut s, .NextCamera) == [.SelectCamera { index: 1 }]
-    assert s.active_device == .Some(1) && toast_text(s) == "B"
-    assert send(mut s, .NextCamera) == [.SelectCamera { index: 0 }]
-    assert s.active_device == .Some(0) && toast_text(s) == "A"
+    let _ = send(mut s, .DevicesChanged { devices: [camera("A"), camera("B")], active: .Some("id-A") })
+    assert send(mut s, .NextCamera) == [.SelectCamera { id: "id-B" }]
+    assert s.active_device == .Some("id-B") && toast_text(s) == "B"
+    assert send(mut s, .NextCamera) == [.SelectCamera { id: "id-A" }]
+    assert s.active_device == .Some("id-A") && toast_text(s) == "A"
 }
 
-test "selecting a camera checks bounds, cancels the countdown and thaws" {
+test "selecting a camera checks it is there, cancels the countdown and thaws" {
     let s = counting(.Sec5)
     s.devices = [camera("A"), camera("B")]
-    s.active_device = .Some(0)
+    s.active_device = .Some("id-A")
     s.popover = .Camera
     s.frozen = true
-    assert send(mut s, .SelectCamera { index: 2 }).is_empty()
-    assert s.active_device == .Some(0) && s.countdown.is_some() && s.popover == .Camera
-    assert send(mut s, .SelectCamera { index: 1 }) == [.SetFrozen { on: false }, .SelectCamera { index: 1 }]
-    assert s.active_device == .Some(1) && s.countdown.is_none() && s.popover == .None && !s.frozen
+    assert send(mut s, .SelectCamera { id: "id-C" }).is_empty()
+    assert s.active_device == .Some("id-A") && s.countdown.is_some() && s.popover == .Camera
+    assert send(mut s, .SelectCamera { id: "id-B" }) == [.SetFrozen { on: false }, .SelectCamera { id: "id-B" }]
+    assert s.active_device == .Some("id-B") && s.countdown.is_none() && s.popover == .None && !s.frozen
+}
+
+test "a new camera has no picture until it delivers one" {
+    let s = live()
+    s.devices = [camera("A"), camera("B")]
+    s.active_device = .Some("id-A")
+    let _ = send(mut s, .SelectCamera { id: "id-B" })
+    assert s.status == .Starting && s.feed_w == 0 && s.feed_h == 0 && !s.can_shoot()
+    assert !takes_photo(send(mut s, .Shutter)) && !s.capturing
+    // On, but without a frame of its own yet.
+    let _ = send(mut s, .CameraStatusChanged { status: .Live })
+    assert !s.can_shoot() && !takes_photo(send(mut s, .Shutter))
+    let _ = send(mut s, .FeedUploaded { width: 640, height: 480, epoch: 9 })
+    assert send(mut s, .Shutter).contains(.CapturePhoto { epoch: 9 })
+}
+
+test "choosing the camera in use changes nothing" {
+    let s = live()
+    s.devices = [camera("A"), camera("B")]
+    s.active_device = .Some("id-A")
+    s.popover = .Camera
+    assert send(mut s, .SelectCamera { id: "id-A" }).is_empty()
+    assert s.status == .Live && s.can_shoot() && s.popover == .None
+    // After an error it means "try this one".
+    s.status = .Error { message: "Busy" }
+    assert send(mut s, .SelectCamera { id: "id-A" }) == [.SelectCamera { id: "id-A" }]
+    assert s.status == .Starting
+}
+
+test "cameras that move in the list keep their identity" {
+    let s = live()
+    let _ = send(mut s, .DevicesChanged { devices: [camera("A"), camera("B")], active: .Some("id-A") })
+    let _ = send(mut s, .DevicesChanged { devices: [camera("New"), camera("B"), camera("A")], active: .Some("id-A") })
+    assert s.active_index() == .Some(2)
+    // The click was meant for B, which was second and still is chosen by name.
+    assert send(mut s, .SelectCamera { id: "id-B" }) == [.SelectCamera { id: "id-B" }]
+    assert toast_text(s) == "B" && s.active_index() == .Some(1)
+    assert send(mut s, .NextCamera) == [.SelectCamera { id: "id-A" }]
+}
+
+/// A state whose countdown has just run out, with the photo still waiting in `effects`.
+fn due() -> glance.AppState {
+    let s = counting(.Sec3)
+    s.devices = [camera("A"), camera("B")]
+    s.active_device = .Some("id-A")
+    let _ = at(mut s, 2900)
+    update(mut s, .Tick { now_ns: T0 + 3 * glance.NS_PER_SEC })
+    assert takes_photo(s.effects) && s.capturing && s.flash_started_ns.is_some()
+    s
+}
+
+test "a disconnect takes back a photo that is waiting, with its sound and flash" {
+    let gone: Vec<glance.CameraStatus> = [.Disconnected, .NoCamera, .Starting, .PermissionDenied, .Error { message: "Busy" }]
+    for status in gone {
+        let s = due()
+        update(mut s, .CameraStatusChanged { status: status.clone() })
+        let work = take_effects(mut s)
+        assert !takes_photo(work) && !work.contains(.PlayShutter)
+        assert !s.capturing && s.flash_started_ns.is_none()
+    }
+    // The same status again is no reason to lose it.
+    let s = due()
+    update(mut s, .CameraStatusChanged { status: .Live })
+    assert takes_photo(take_effects(mut s))
+}
+
+test "switching cameras takes back a photo that is waiting" {
+    let msgs: Vec<glance.Msg> = [.SelectCamera { id: "id-B" }, .NextCamera, .RetryCamera]
+    for m in move msgs {
+        let s = due()
+        update(mut s, move m)
+        assert !takes_photo(take_effects(mut s)) && !s.capturing
+    }
 }
 
 test "an active camera outside the list is dropped" {
     let s = live()
-    let _ = send(mut s, .DevicesChanged { devices: [camera("A")], active: .Some(1) })
+    let _ = send(mut s, .DevicesChanged { devices: [camera("A")], active: .Some("id-B") })
     assert s.devices.len() == 1 && s.active_device.is_none()
     let _ = send(mut s, .DevicesChanged { devices: [], active: .None })
     assert s.devices.is_empty() && s.active_device.is_none()
@@ -341,11 +450,44 @@ test "a disconnect cancels the countdown, the photo and the freeze" {
     assert s.status == .Disconnected && s.countdown.is_none() && !s.capturing && !s.frozen
     assert at(mut s, 9000).is_empty()
     let _ = send(mut s, .CameraStatusChanged { status: .Live })
-    let _ = send(mut s, .FeedUploaded { width: 640, height: 480 })
+    let _ = send(mut s, .FeedUploaded { width: 640, height: 480, epoch: 5 })
     assert s.feed_w == 640 && s.feed_h == 480 && s.can_shoot()
 }
 
 // ---- Interface ----
+
+test "opening anything over the picture ends the countdown without a photo" {
+    let msgs: Vec<glance.Msg> = [
+        .OpenPreview, .ToggleShortcuts, .SavePhotoAs, .EditCustomTimer
+        .TogglePopover { popover: .Timer }, .TogglePopover { popover: .Camera }, .TogglePopover { popover: .Tools }
+    ]
+    for m in move msgs {
+        let s = counting(.Sec5)
+        s.last_photo = .Some(photo())
+        assert !takes_photo(send(mut s, move m))
+        assert s.countdown.is_none() && !s.capturing && s.flash_started_ns.is_none()
+        assert toast_text(s) == "Timer cancelled"
+        assert !takes_photo(at(mut s, 9000))
+    }
+}
+
+test "Quick Tools shows its settings itself, so no toast covers it" {
+    let msgs: Vec<glance.Msg> = [
+        .SetZoom { zoom: 1.5 }, .ToggleAspect, .SetRingLight { light: .Warm }, .SetGuide { guide: .Thirds }
+        .ToggleMute, .TogglePin, .ToggleMirror, .ToggleFreeze
+    ]
+    for m in move msgs {
+        let s = live()
+        s.popover = .Tools
+        s.toast = .Some(glance.Toast { message: "Zoom 1×", started_ns: T0 })
+        let _ = send(mut s, move m)
+        assert s.toast.is_none() && s.popover == .Tools
+        // Trouble is still told.
+        let _ = send(mut s, .ShowToast { message: "Oh", kind: .Failure })
+        let _ = send(mut s, .ToggleMute)
+        assert toast_text(s) == "Oh"
+    }
+}
 
 test "popovers and shortcuts replace each other" {
     let s = live()
@@ -371,6 +513,7 @@ test "Escape dismisses one layer at a time" {
     s.popover = .Timer
     s.shortcuts_open = true
     s.preview_open = true
+    s.confirm_delete = true
     s.frozen = true
     let _ = send(mut s, .Escape)
     assert s.countdown.is_none() && s.timer_draft.editing
@@ -379,7 +522,9 @@ test "Escape dismisses one layer at a time" {
     let _ = send(mut s, .Escape)
     assert s.popover == .None && s.shortcuts_open
     let _ = send(mut s, .Escape)
-    assert !s.shortcuts_open && s.preview_open
+    assert !s.shortcuts_open && s.confirm_delete
+    let _ = send(mut s, .Escape)
+    assert !s.confirm_delete && s.preview_open
     let _ = send(mut s, .Escape)
     assert !s.preview_open && s.frozen
     assert send(mut s, .Escape) == [.SetFrozen { on: false }, level()]
@@ -436,6 +581,7 @@ test "a saved photo keeps the camera in view, then opens, acts and is deleted" {
     assert send(mut s, .CopyPhoto) == [.CopyPhoto { path: "/p/Glance-1.png" }]
     assert send(mut s, .RevealPhoto) == [.RevealPhoto { path: "/p/Glance-1.png" }]
     assert send(mut s, .SavePhotoAs) == [.SavePhotoAs { path: "/p/Glance-1.png", file_name: "Glance-1.png" }]
+    assert send(mut s, .DeletePhoto).is_empty()
     assert send(mut s, .DeletePhoto) == [.DeletePhoto { path: "/p/Glance-1.png" }]
     assert s.toast.is_none() && s.last_photo.is_some()
 
@@ -446,7 +592,36 @@ test "a saved photo keeps the camera in view, then opens, acts and is deleted" {
     assert s.preview_open && s.popover == .None
     let _ = send(mut s, .PhotoDeleted)
     assert s.last_photo.is_none() && s.thumb.is_none() && !s.preview_open
-    assert toast_text(s) == "Photo deleted"
+    assert toast_text(s) == "Moved to Trash"
+}
+
+test "deleting takes two presses in a row" {
+    let s = live()
+    s.last_photo = .Some(photo())
+    let _ = send(mut s, .OpenPreview)
+    assert send(mut s, .DeletePhoto).is_empty()
+    assert s.confirm_delete && s.preview_open
+    let others: Vec<glance.Msg> = [.CopyPhoto, .RevealPhoto, .SavePhotoAs, .ClosePreview, .OpenPreview, .Escape, .ToggleShortcuts]
+    for m in move others {
+        s.confirm_delete = true
+        s.shortcuts_open = false
+        let _ = send(mut s, move m)
+        assert !s.confirm_delete
+        assert send(mut s, .DeletePhoto).is_empty()
+    }
+    assert send(mut s, .DeletePhoto) == [.DeletePhoto { path: "/p/Glance-1.png" }]
+    // If that fails, it asks again.
+    assert !s.confirm_delete && s.last_photo.is_some()
+}
+
+test "the HUD and the new thumbnail stay a while after a timed photo" {
+    let s = counting(.Sec10)
+    assert at(mut s, 10_000) == shot()
+    let _ = send(mut s, .PhotoSaved { photo: photo(), thumb: .None })
+    let _ = at(mut s, 12_499)
+    assert s.hud_visible()
+    let _ = at(mut s, 12_500)
+    assert !s.hud_visible()
 }
 
 test "a failed photo frees the shutter" {
@@ -467,7 +642,7 @@ test "photo actions do nothing without a photo" {
 // ---- Any sequence ----
 
 fn any_msg(mut random: std.Tape, now_ns: u64) -> glance.Msg {
-    match random.pick(20) {
+    match random.pick(24) {
         0 | 1 | 2 | 3 => .Tick { now_ns: now_ns + random.pick(4_000_000_000) }
         4 => .Shutter
         5 => .SetZoom { zoom: random.int_span(-500, 500).to_f32() / 100.0 }
@@ -483,7 +658,11 @@ fn any_msg(mut random: std.Tape, now_ns: u64) -> glance.Msg {
         15 => .ToggleMute
         16 => .CameraStatusChanged { status: if random.bool() { .Live } else { .Disconnected } }
         17 => .PhotoSaved { photo: photo(), thumb: .None }
-        18 => .DevicesChanged { devices: [camera("A"), camera("B")], active: .Some(random.pick(4).to_u32()) }
+        18 => .DevicesChanged { devices: [camera("A"), camera("B")], active: if random.bool() { .Some("id-A") } else { .Some("id-gone") } }
+        19 => .FeedUploaded { width: 64, height: 48, epoch: random.pick(9) }
+        20 => .TogglePopover { popover: .Tools }
+        21 => .ToggleShortcuts
+        22 => .OpenPreview
         _ => .NextCamera
     }
 }
@@ -498,11 +677,14 @@ test "no sequence of messages breaks the state" (seed: u64, mut random: std.Tape
         assert s.zoom >= glance.ZOOM_MIN && s.zoom <= glance.ZOOM_MAX
         assert s.timer_draft.secs >= 1 && s.timer_draft.secs <= 60
         if s.timer is .Custom(n) { assert n >= 1 && n <= 60 }
-        if s.active_device is .Some(i) { assert i.to_u64() < s.devices.len() }
+        assert s.active_device.is_none() || s.active_index().is_some()
+        assert s.status.is_live() || !takes_photo(work) && !s.can_shoot()
+        if s.countdown.is_some() { assert s.popover == .None && !s.shortcuts_open && !s.preview_open }
+        assert s.timer_draft.editing || s.timer_draft.text == "${s.timer_draft.secs}"
         if s.countdown is .Some(c) { assert s.status.is_live() && !s.capturing && !c.is_due(s.now_ns) }
         assert !s.timer_draft.editing || s.popover == .Timer
         assert !s.shortcuts_open || s.popover == .None
-        assert !work.contains(.CapturePhoto) || s.capturing
+        assert !takes_photo(work) || s.capturing
         if s.muted { assert !work.contains(.PlayShutter) && !work.contains(.PlayTick) }
     }
 }

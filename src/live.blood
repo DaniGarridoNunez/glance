@@ -29,7 +29,7 @@ pub struct Live {
 pub fn Live.new(move s: glance.AppState, demo: bool) -> Live { Live { s, demo } }
 
 /// Opens the window and runs until it closes. Returns the exit status.
-pub fn run(demo: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
+pub fn run(demo: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Trash } {
     let mode = ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: glance.WINDOW_MIN_W, min_h_pt: glance.WINDOW_MIN_H }
     let sh = ui.Window.open(glance.WINDOW_W, glance.WINDOW_H, "Glance", ui.tokens.Theme.Dark, mode)
     if !sh.is_open() { return 2 }
@@ -53,11 +53,8 @@ pub fn run(demo: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, glance.came
     while !l.quit {
         for i in 0..ev.len() { ev[i] = quiet }
         let nap = l.nap_ms(w.wants_frame(), ui.WindowHost.now_ns())
-        let open = sh.poll_inputs_with(nap, mut ev.view_of_mut(), mut w, mut l, ui.OutlineText {}, { l, mut v => glance.view.draw(l.s, mut v) }) { mut l, move msg, move cmds =>
-            send(mut l, move msg)
-            move cmds
-        }
-        if !open { break }
+        let n = sh.poll_window(nap, mut ev.view_of_mut(), mut w, ui.OutlineText {})
+        if !take_input(mut l, mut w, mut sh, ev[0..n]) { break }
 
         l.advance(ui.WindowHost.now_ns(), touched(ev))
         hear_camera(mut l, mut sh)
@@ -80,6 +77,35 @@ fn paint(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) needs { ui
     if !(kind is .Idle) || sh.has_pending_submit() || l.was_active != active {
         let _ = sh.present(mut w, kind, active)
         l.was_active = active
+    }
+}
+
+/// Routes `ev` to whatever is on screen by the time each one is its turn. False when the window should
+/// close.
+fn take_input(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window, ev: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost } {
+    for e in ev {
+        if is_idle_repeat(e, l.s.timer_draft.editing) { continue }
+        // The last event may have opened something that this one is for.
+        if w.needs_routes_step() { let _ = w.step_host_with(l, mut sh) { l, mut v => glance.view.draw(l.s, mut v) } }
+        let open = sh.route_event_with(e, mut w, mut l, { l, mut v => glance.view.draw(l.s, mut v) }) { mut l, move msg, move cmds =>
+            send(mut l, move msg)
+            move cmds
+        }
+        if !open { return false }
+    }
+    true
+}
+
+/// Whether `e` comes from a key held down that should act only once. Zooming, moving about and typing
+/// a custom timer go on; a held Space must not take photo after photo, nor M flicker the mirror.
+fn is_idle_repeat(e: ui.engine.HostEvent, editing: bool) -> bool {
+    let typed = e.kind == ui.engine.EV_TEXT
+    if !(typed || e.kind == ui.engine.EV_KEY) || e.mods & ui.engine.MOD_REPEAT == 0 { return false }
+    if ui.engine.mac_mods(e.mods).cmd { return true }
+    match ui.engine.mac_key(if typed { e.b } else { e.a }) {
+        .Space | .Enter | .Escape => true
+        .Char { ch } => if editing { ch < '0' || ch > '9' } else { ch != '+' && ch != '=' && ch != '-' }
+        _ => false
     }
 }
 
@@ -150,7 +176,7 @@ fn begin_camera(mut l: Live) needs { glance.camera.CameraHost, ui.WindowHost } {
 fn report_devices(mut l: Live) needs { glance.camera.CameraHost, ui.WindowHost } {
     send(mut l, .DevicesChanged {
         devices: glance.camera.CameraHost.list_devices()
-        active: glance.camera.CameraHost.active_device_index()
+        active: glance.camera.CameraHost.active_device_id()
     })
 }
 
@@ -175,7 +201,7 @@ pub fn pull_frame(mut l: Live, mut sh: ui.Window) needs { glance.camera.CameraHo
     let slot = ui.ExternalSlot { raw: glance.FEED_SLOT }
     if !sh.upload_external(slot, l.pixels.view_of(), info.width.to_u64(), info.height.to_u64(), .Bgra8) { return }
     l.shown = info.generation
-    send(mut l, .FeedUploaded { width: info.width, height: info.height })
+    send(mut l, .FeedUploaded { width: info.width, height: info.height, epoch: info.epoch })
 }
 
 fn next_demo_frame(mut l: Live, mut sh: ui.Window) needs { glance.camera.CameraHost, ui.WindowHost } {
@@ -188,35 +214,42 @@ fn next_demo_frame(mut l: Live, mut sh: ui.Window) needs { glance.camera.CameraH
     pull_frame(mut l, mut sh)
 }
 
-fn select_camera(mut l: Live, index: u32) needs { glance.camera.CameraHost, ui.WindowHost } {
-    try { glance.camera.CameraHost.select_device(index)? } catch {
+fn select_camera(mut l: Live, id: str) needs { glance.camera.CameraHost, ui.WindowHost } {
+    try { glance.camera.CameraHost.select_device_id(id)? } catch {
         e => {
             say(mut l, e.message(), .Failure)
             // Shows the camera still in use again.
             report_devices(mut l)
+            send(mut l, .CameraStatusChanged { status: glance.camera.CameraHost.status_snapshot() })
             return
         }
     }
     // After an error the camera is off, and choosing one means "use this".
-    if !glance.camera.CameraHost.is_running() { begin_camera(mut l) }
+    if !glance.camera.CameraHost.is_running() {
+        begin_camera(mut l)
+    } else {
+        // `.Starting` until the new camera's first frame, also if the last one was heard from since.
+        send(mut l, .CameraStatusChanged { status: glance.camera.CameraHost.status_snapshot() })
+    }
 }
 
 // ---- Side effects ----
 
 /// Performs the reducer's work in order, including what that work leads to.
-fn perform_all(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
+fn perform_all(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Trash } {
     while true {
         let work = glance.reducer.take_effects(mut l.s)
         if work.is_empty() { return }
         for effect in move work {
             // The flash is on screen while the photo is encoded.
             if effect is .CapturePhoto { paint(mut l, mut w, mut sh) }
-            perform(mut l, mut sh, effect)
+            perform(mut l, mut sh, w.vp(), effect)
         }
     }
 }
 
-fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
+/// `view` is the window's inside, whose shape a photo has in `.Fill`.
+fn perform(mut l: Live, mut sh: ui.Window, view: ui.Size, effect: glance.SideEffect) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Trash } {
     match effect {
         .SetMirrored { on } => {
             glance.camera.CameraHost.set_mirrored(on)
@@ -235,14 +268,7 @@ fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui
             pull_frame(mut l, mut sh)
         }
         .SetPinned { on } => { let _ = sh.set_window_level(if on { .Floating } else { .Normal }) }
-        .SetHiddenFromShare { on } => {
-            // Never claim to be hidden when the window is not.
-            if !sh.set_screen_share_private(on) && on {
-                send(mut l, .ToggleHideFromShare)
-                say(mut l, "This Mac can't hide the window", .Failure)
-            }
-        }
-        .SelectCamera { index } => select_camera(mut l, index)
+        .SelectCamera { id } => select_camera(mut l, id)
         .RefreshCameras => {
             let _ = glance.camera.CameraHost.refresh_devices()
             report_devices(mut l)
@@ -253,7 +279,7 @@ fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui
                 say(mut l, "Open System Settings › Privacy › Camera", .Failure)
             }
         }
-        .CapturePhoto => take_photo(mut l, mut sh)
+        .CapturePhoto { epoch } => take_photo(mut l, mut sh, epoch, l.s.aspect.crop_aspect(view.w, view.h))
         .PlayShutter => glance.camera.CameraHost.play_shutter_sound()
         .PlayTick => glance.camera.CameraHost.play_tick_sound()
         .Haptic { kind } => { let _ = sh.haptic(kind) }
@@ -273,8 +299,8 @@ fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui
 
 // ---- Photos ----
 
-fn take_photo(mut l: Live, mut sh: ui.Window) needs { ui.WindowHost, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
-    let shot = try { glance.camera.CameraHost.capture_png()? } catch {
+fn take_photo(mut l: Live, mut sh: ui.Window, epoch: u64, aspect: f32) needs { ui.WindowHost, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
+    let shot = try { glance.camera.CameraHost.capture_png(epoch, aspect)? } catch {
         e => { send(mut l, .PhotoFailed { message: e.message() }); return }
     }
     let .Some(dir) = glance.storage.resolve_photos_dir() else {
@@ -321,12 +347,12 @@ fn write_problem(kind: std.sys.IoKind) -> str {
     }
 }
 
-fn delete(mut l: Live, mut sh: ui.Window, path: str) needs { ui.WindowHost, std.sys.Fs } {
+fn delete(mut l: Live, mut sh: ui.Window, path: str) needs { ui.WindowHost, glance.storage.Trash } {
     try { glance.storage.delete_photo(path)? } catch {
         e => {
             // Someone already deleted it in Finder, which is what was asked for.
             if !(e.kind is .NotFound) {
-                say(mut l, "The photo could not be deleted", .Failure)
+                say(mut l, "The photo could not be moved to the Trash", .Failure)
                 return
             }
         }

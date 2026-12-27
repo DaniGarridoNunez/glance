@@ -15,6 +15,8 @@ pub const AMBER_RGB: u32 = 0xFFD08A
 pub const ICE_RGB: u32 = 0xB9DDFF
 /// Stop and delete.
 pub const CRIMSON_RGB: u32 = 0xFF453A
+/// Behind white words, which `CRIMSON_RGB` is too light for.
+pub const CRIMSON_FILL_RGB: u32 = 0xD1261C
 pub const CRIMSON_TEXT_RGB: u32 = 0xFF8A82
 pub const GREEN_RGB: u32 = 0x5EDC8A
 
@@ -50,6 +52,9 @@ pub const SHUTTER_STOP: f32 = 22.0
 pub const CHIP_H: f32 = 28.0
 pub const PILL_H: f32 = 28.0
 pub const DISC: f32 = 120.0
+/// The countdown in a small window: the pill's height, and the ring in it.
+pub const COUNT_PILL_H: f32 = 56.0
+pub const COUNT_RING: f32 = 42.0
 
 // ---- Type ----
 
@@ -100,11 +105,12 @@ pub fn pill(height: f32) -> ui.Style {
 
 /// How a control is lit.
 @derive(Copy, Eq)
-pub enum Tone { Quiet, Raised, On, Amber, Ice, Danger, Primary }
+pub enum Tone { Quiet, Raised, On, Amber, Ice, Danger, Crimson, Primary }
 
 pub fn Tone.ink(t: Tone) -> ui.Color {
     match t {
         .Quiet | .Raised => text()
+        .Crimson => white(1.0)
         .Danger => ui.Color.from_rgb(CRIMSON_TEXT_RGB, 1.0)
         .On | .Amber | .Ice | .Primary => ink()
     }
@@ -116,6 +122,7 @@ pub fn control(tone: Tone, radius: f32) -> ui.Style {
         .Quiet => (ui.Color.clear(), white(0.10), white(0.18))
         .Raised => (white(0.05), white(0.10), white(0.17))
         .Danger => (ui.Color.from_rgb(CRIMSON_RGB, 0.14), ui.Color.from_rgb(CRIMSON_RGB, 0.24), ui.Color.from_rgb(CRIMSON_RGB, 0.34))
+        .Crimson => (ui.Color.from_rgb(CRIMSON_FILL_RGB, 1.0), ui.Color.from_rgb(CRIMSON_FILL_RGB, 0.88), ui.Color.from_rgb(CRIMSON_FILL_RGB, 0.74))
         .On | .Primary => (white(0.92), white(1.0), white(0.80))
         .Amber => (ui.Color.from_rgb(AMBER_RGB, 0.94), amber(), ui.Color.from_rgb(AMBER_RGB, 0.80))
         .Ice => (ui.Color.from_rgb(ICE_RGB, 0.94), ice(), ui.Color.from_rgb(ICE_RGB, 0.80))

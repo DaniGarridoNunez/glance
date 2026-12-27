@@ -9,16 +9,17 @@ priv struct Shot {
     w: u32
     h: u32
     generation: u64
+    epoch: u64 = 0
 }
 
 /// The current picture, straight from `CameraSys`.
 priv fn grab(cam: u64) -> Shot needs { CameraSys } {
     let none: Vec<u8> = []
-    let (w, h, generation): (u32, u32, u64) = (0, 0, 0)
-    assert CameraSys.copy_frame_bgra(cam, mut none.view_of_mut(), 0, mut w, mut h, mut generation) == ERR_BUFFER_TOO_SMALL
+    let (w, h, generation, epoch): (u32, u32, u64, u64) = (0, 0, 0, 0)
+    assert CameraSys.copy_frame_bgra(cam, mut none.view_of_mut(), 0, mut w, mut h, mut generation, mut epoch) == ERR_BUFFER_TOO_SMALL
     let px = Vec.filled<u8>(rgba_len(w, h), 7)
-    assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 0, mut w, mut h, mut generation) == OK
-    Shot { px, w, h, generation }
+    assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 0, mut w, mut h, mut generation, mut epoch) == OK
+    Shot { px, w, h, generation, epoch }
 }
 
 priv fn demo_cam() -> u64 needs { CameraSys } {
@@ -195,14 +196,14 @@ test "copying checks the stride and the buffer" {
         defer CameraSys.destroy(cam)
         assert CameraSys.render_demo_frame(cam, 32, 16, 0) == OK
         let tight = grab(cam)
-        let (w, h, generation): (u32, u32, u64) = (0, 0, 0)
+        let (w, h, generation, epoch): (u32, u32, u64, u64) = (0, 0, 0, 0)
         // 16 rows of 140 bytes, the last without its padding.
         let px = Vec.filled<u8>(15 * 140 + 128, 7)
-        assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 124, mut w, mut h, mut generation) == ERR_INVALID
-        assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 130, mut w, mut h, mut generation) == ERR_INVALID
-        assert CameraSys.copy_frame_bgra(cam, mut px.items.slice_mut(0, 15 * 140 + 127), 140, mut w, mut h, mut generation) == ERR_BUFFER_TOO_SMALL
+        assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 124, mut w, mut h, mut generation, mut epoch) == ERR_INVALID
+        assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 130, mut w, mut h, mut generation, mut epoch) == ERR_INVALID
+        assert CameraSys.copy_frame_bgra(cam, mut px.items.slice_mut(0, 15 * 140 + 127), 140, mut w, mut h, mut generation, mut epoch) == ERR_BUFFER_TOO_SMALL
         assert w == 32 && h == 16 && px[0] == 7
-        assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 140, mut w, mut h, mut generation) == OK
+        assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 140, mut w, mut h, mut generation, mut epoch) == OK
         for y in 0..16u64 {
             assert std.bytes.cmp(px[y * 140..y * 140 + 128], tight.px[y * 128..y * 128 + 128]) == .Equal
             assert y == 15 || px[y * 140 + 128] == 7
@@ -215,13 +216,13 @@ test "a photo is the picture on screen, as a png" {
         let cam = demo_cam()
         defer CameraSys.destroy(cam)
         let (token, len, w, h): (u64, u64, u32, u32) = (7, 7, 7, 7)
-        assert CameraSys.capture_png(cam, mut token, mut len, mut w, mut h) == ERR_NO_FRAME
+        assert CameraSys.capture_png(cam, 1, 0.0, mut token, mut len, mut w, mut h) == ERR_NO_FRAME
         assert token == 0 && len == 0 && w == 0 && h == 0
 
         assert CameraSys.render_demo_frame(cam, 320, 180, 0) == OK
         assert CameraSys.set_zoom(cam, 2.0) == 2.0
         let shown = grab(cam)
-        assert CameraSys.capture_png(cam, mut token, mut len, mut w, mut h) == OK
+        assert CameraSys.capture_png(cam, grab(cam).epoch, 0.0, mut token, mut len, mut w, mut h) == OK
         assert token != 0 && w == 160 && h == 90
         let short = Vec.filled<u8>(len - 1, 0)
         assert CameraSys.copy_bytes(token, mut short.view_of_mut()) == 0
@@ -241,12 +242,75 @@ test "a photo is the picture on screen, as a png" {
     }
 }
 
+test "a photo is cropped to the window's shape, around the centre, mirrored and zoomed" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.render_demo_frame(cam, 320, 180, 0) == OK
+        let whole = grab(cam)
+        // The aspect asked for, and the size of the photo.
+        let cases: [(f32, f32, u32, u32); 7] = [
+            (1.0, 0.0, 320, 180), (1.0, 1.5, 270, 180), (1.0, 1.0, 180, 180), (1.0, 4.0, 320, 80)
+            (2.0, 1.5, 136, 90), (1.0, -1.0, 320, 180), (1.0, 0.0 / 0.0, 320, 180)
+        ]
+        for c in cases {
+            assert CameraSys.set_zoom(cam, c.0) == c.0
+            let (token, len, w, h): (u64, u64, u32, u32) = (0, 0, 0, 0)
+            assert CameraSys.capture_png(cam, whole.epoch, c.1, mut token, mut len, mut w, mut h) == OK
+            assert w == c.2 && h == c.3
+            let png = Vec.filled<u8>(len, 0)
+            assert CameraSys.copy_bytes(token, mut png.view_of_mut()) == len
+            CameraSys.free_bytes(token)
+            let photo = image.png_decode(png, image.Caps {}, .Libpng)?
+            assert photo.w == w && photo.h == h
+            swap_red_blue(mut photo.pixels)
+            assert is_centre_of(Shot { px: photo.pixels.clone(), w, h, generation: 0 }, whole)
+
+            // The thumbnail has the shape of the file.
+            let px = Vec.filled<u8>(rgba_len(320, 320), 0)
+            let (tw, th): (u32, u32) = (0, 0)
+            assert CameraSys.copy_thumb_rgba(cam, 320, mut px.view_of_mut(), mut tw, mut th) == OK
+            assert tw == w && th == h
+        }
+    }
+}
+
+test "switching drops the last camera's picture, and it can't be captured any more" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.start(cam) == OK
+        assert CameraSys.render_demo_frame(cam, 64, 64, 0) == OK
+        let last = grab(cam)
+        assert CameraSys.session_state(cam) == SESSION_RUNNING
+        assert CameraSys.select_device_by_id(cam, std.bytes.of_str("demo-1")) == OK
+        assert CameraSys.session_state(cam) == SESSION_STARTING
+
+        let (token, len, w, h): (u64, u64, u32, u32) = (0, 0, 0, 0)
+        assert CameraSys.frame_dims(cam, mut w, mut h) == ERR_NO_FRAME
+        assert CameraSys.capture_png(cam, last.epoch, 0.0, mut token, mut len, mut w, mut h) == ERR_NO_FRAME
+
+        // Nor does the old request take a picture of the new camera.
+        assert CameraSys.render_demo_frame(cam, 32, 32, 0) == OK
+        assert CameraSys.session_state(cam) == SESSION_RUNNING
+        assert CameraSys.capture_png(cam, last.epoch, 0.0, mut token, mut len, mut w, mut h) == ERR_STALE
+        assert token == 0 && len == 0 && w == 0 && h == 0
+        let fresh = grab(cam)
+        assert fresh.epoch > last.epoch && fresh.w == 32
+        assert CameraSys.capture_png(cam, fresh.epoch, 0.0, mut token, mut len, mut w, mut h) == OK
+
+        // Choosing the same camera again changes nothing.
+        assert CameraSys.select_device_by_id(cam, std.bytes.of_str("demo-1")) == OK
+        assert grab(cam).epoch == fresh.epoch && CameraSys.session_state(cam) == SESSION_RUNNING
+    }
+}
+
 test "destroying the camera frees its photos" {
     provide { CameraSys } {
         let cam = demo_cam()
         assert CameraSys.render_demo_frame(cam, 32, 32, 0) == OK
         let (token, len, w, h): (u64, u64, u32, u32) = (0, 0, 0, 0)
-        assert CameraSys.capture_png(cam, mut token, mut len, mut w, mut h) == OK
+        assert CameraSys.capture_png(cam, grab(cam).epoch, 0.0, mut token, mut len, mut w, mut h) == OK
         CameraSys.destroy(cam)
         let png = Vec.filled<u8>(len, 0)
         assert CameraSys.copy_bytes(token, mut png.view_of_mut()) == 0
@@ -288,7 +352,7 @@ test "the thumbnail stays with the last photo" {
         defer CameraSys.destroy(cam)
         assert CameraSys.render_demo_frame(cam, 64, 64, 0) == OK
         let (token, len, w, h): (u64, u64, u32, u32) = (0, 0, 0, 0)
-        assert CameraSys.capture_png(cam, mut token, mut len, mut w, mut h) == OK
+        assert CameraSys.capture_png(cam, grab(cam).epoch, 0.0, mut token, mut len, mut w, mut h) == OK
         CameraSys.free_bytes(token)
         let photo = grab(cam)
         assert CameraSys.render_demo_frame(cam, 128, 64, 1_900_000_000) == OK
@@ -323,16 +387,21 @@ test "the demo cameras can be listed and switched" {
         let cam = demo_cam()
         defer CameraSys.destroy(cam)
         assert CameraSys.device_count(cam) == 2 && CameraSys.refresh_devices(cam) == 2
-        assert CameraSys.active_device_index(cam) == 0
+        assert active_id(cam) == "demo-0"
         assert device_id(cam, 0) == "demo-0" && device_id(cam, 1) == "demo-1"
         assert device_name(cam, 0) != "" && device_id(cam, 2) == ""
         assert CameraSys.render_demo_frame(cam, 16, 16, 0) == OK
         assert CameraSys.set_frozen(cam, true) == OK
         let _ = CameraSys.drain_wake(cam)
-        assert CameraSys.select_device(cam, 1) == OK
-        assert CameraSys.active_device_index(cam) == 1
+        let unknown = std.bytes.of_str("demo-2")
+        assert CameraSys.select_device_by_id(cam, unknown) == ERR_NO_DEVICE
+        let not_text: Vec<u8> = [255, 254]
+        assert CameraSys.select_device_by_id(cam, not_text) == ERR_NO_DEVICE
+        assert CameraSys.select_device_by_id(cam, unknown[0..0]) == ERR_NO_DEVICE
+        assert active_id(cam) == "demo-0" && CameraSys.drain_wake(cam) == 0
+        assert CameraSys.select_device_by_id(cam, std.bytes.of_str("demo-1")) == OK
+        assert active_id(cam) == "demo-1"
         assert CameraSys.drain_wake(cam) == EVENT_DEVICES
-        assert CameraSys.select_device(cam, 2) == ERR_NO_DEVICE
         // Switching unfroze it.
         let before = CameraSys.frame_generation(cam)
         assert CameraSys.render_demo_frame(cam, 16, 16, 0) == OK
@@ -375,7 +444,7 @@ test "the live host runs the demo from open to close" {
         assert CameraHost.wake_fd().is_some()
         assert CameraHost.permission_status() == .Authorized
         assert CameraHost.status_snapshot() == .Starting
-        assert CameraHost.list_devices().len() == 2 && CameraHost.active_device_index() == .Some(0)
+        assert CameraHost.list_devices().len() == 2 && CameraHost.active_device_id() == .Some("demo-0")
         let _ = CameraHost.drain_wake()
         CameraHost.request_permission()?
         CameraHost.start()?
@@ -388,14 +457,14 @@ test "the live host runs the demo from open to close" {
         CameraHost.render_demo_frame(128, 72, 0)?
         assert CameraHost.drain_wake() == CameraEvents { frame: true }
         let info = CameraHost.copy_frame_bgra(mut pixels)?
-        assert info == FrameInfo { width: 128, height: 72, generation: CameraHost.frame_generation() }
+        assert info == FrameInfo { width: 128, height: 72, generation: CameraHost.frame_generation(), epoch: info.epoch }
         assert pixels.len() == 128 * 72 * 4
 
         // The same buffer shrinks and grows with the picture.
         assert CameraHost.set_zoom(2.0) == 2.0 && CameraHost.frame_dims() == (64, 36)
         let _ = CameraHost.copy_frame_bgra(mut pixels)?
         assert pixels.len() == 64 * 36 * 4
-        let photo = CameraHost.capture_png()?
+        let photo = CameraHost.capture_png(info.epoch, 0.0)?
         assert starts_like_png(photo.png) && photo.width == 64 && photo.height == 36
         let thumb = CameraHost.copy_thumb_rgba(32)?
         assert thumb.width == 32 && thumb.height == 18 && thumb.rgba.len() == 32 * 18 * 4
@@ -403,9 +472,11 @@ test "the live host runs the demo from open to close" {
         let _ = CameraHost.copy_frame_bgra(mut pixels)?
         assert pixels.len() == 128 * 72 * 4
 
-        CameraHost.select_device(1)?
-        assert CameraHost.active_device_index() == .Some(1)
-        assert (try CameraHost.select_device(9)) == .Err(CameraError.NoDevice)
+        CameraHost.select_device_id("demo-1")?
+        assert CameraHost.active_device_id() == .Some("demo-1")
+        assert (try CameraHost.select_device_id("demo-9")) == .Err(CameraError.NoDevice)
+        assert CameraHost.frame_dims() == (0, 0)
+        CameraHost.render_demo_frame(128, 72, 0)?
         assert looks_like_stamp(std.bytes.of_str(CameraHost.local_timestamp()))
         CameraHost.play_tick_sound()
         CameraHost.stop()
@@ -446,11 +517,49 @@ test "the fake host behaves like the demo" {
         assert CameraHost.set_zoom(0.5) == 1.0 && CameraHost.set_zoom(5.0) == 2.5
         assert CameraHost.set_zoom(1.0) == 1.0
 
-        let photo = CameraHost.capture_png()?
+        let photo = CameraHost.capture_png(info.epoch, 0.0)?
         assert starts_like_png(photo.png) && photo.width == 32 && photo.height == 16
         let thumb = CameraHost.copy_thumb_rgba(16)?
         assert thumb.width == 16 && thumb.height == 8 && is_opaque(thumb.rgba)
         assert looks_like_stamp(std.bytes.of_str(CameraHost.local_timestamp()))
+    }
+}
+
+test "the fake host crops photos and refuses stale ones as the bridge does" {
+    provide { CameraHost.Fake } {
+        CameraHost.open(true)?
+        CameraHost.start()?
+        CameraHost.render_demo_frame(32, 16, 0)?
+        let pixels: Vec<u8> = []
+        let last = CameraHost.copy_frame_bgra(mut pixels)?
+        let whole = Shot { px: pixels.clone(), w: 32, h: 16, generation: 0 }
+        let photo = CameraHost.capture_png(last.epoch, 1.5)?
+        assert photo.width == 24 && photo.height == 16
+        let shot = image.png_decode(photo.png, image.Caps {}, .Libpng)?
+        swap_red_blue(mut shot.pixels)
+        assert is_centre_of(Shot { px: shot.pixels.clone(), w: 24, h: 16, generation: 0 }, whole)
+
+        CameraHost.select_device_id("fake-1")?
+        assert CameraHost.status_snapshot() == .Starting && CameraHost.frame_dims() == (0, 0)
+        assert (try CameraHost.capture_png(last.epoch, 0.0)).err() == .Some(CameraError.NoFrame)
+        CameraHost.render_demo_frame(32, 16, 0)?
+        assert CameraHost.status_snapshot() == .Live
+        assert (try CameraHost.capture_png(last.epoch, 0.0)).err() == .Some(CameraError.Stale)
+    }
+}
+
+test "a camera is chosen by id, wherever it is in the list" {
+    provide { CameraHost.Fake } {
+        CameraHost.open(true)?
+        let seen = CameraHost.list_devices()
+        // Another camera is plugged in, ahead of the ones already seen.
+        CameraFake.camera({ mut f => f.devices = [glance.CameraDevice { id: "new", name: "New" }, f.devices[1].clone(), f.devices[0].clone()] })
+        assert CameraHost.active_device_id() == .Some("fake-0")
+        CameraHost.select_device_id(seen[1].id)?
+        assert CameraHost.active_device_id() == .Some("fake-1")
+        CameraFake.camera({ mut f => f.devices = [f.devices[0].clone(), f.devices[2].clone()] })
+        assert CameraHost.active_device_id().is_none() && CameraHost.list_devices().len() == 2
+        assert (try CameraHost.select_device_id(seen[1].id)) == .Err(CameraError.NoDevice)
     }
 }
 
@@ -472,7 +581,7 @@ test "the fake host can be steered into every state" {
         assert CameraHost.status_snapshot() == .Error { message: "In use." }
 
         CameraFake.camera({ mut f => { f.raw_w = 16; f.raw_h = 16; f.capture_error = .Some(CameraError.System { message: "Full." }) } })
-        assert (try CameraHost.capture_png()).err() == .Some(CameraError.System { message: "Full." })
+        assert (try CameraHost.capture_png(1, 0.0)).err() == .Some(CameraError.System { message: "Full." })
         CameraFake.camera({ mut f => { assert f.calls == ["open false", "start", "start", "capture_png"] } })
         assert (try CameraHost.render_demo_frame(16, 16, 0)) == .Err(CameraError.Invalid)
     }

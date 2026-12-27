@@ -150,15 +150,38 @@ SWIFT
 swift build/icon.swift build/Glance.iconset
 iconutil -c icns build/Glance.iconset -o build/Glance.icns
 
-echo "==> Assembling $APP"
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp build/Glance "$APP/Contents/MacOS/Glance"
-cp build/Glance.icns "$APP/Contents/Resources/Glance.icns"
-cp assets/Info.plist "$APP/Contents/Info.plist"
-plutil -lint "$APP/Contents/Info.plist"
+# Built and checked beside the app, so that a failure leaves the last good one alone. On the same disk,
+# because only there can the two trade places.
+STAGED=dist/.Glance.app.staging
+trap 'rm -rf "$STAGED"' EXIT
+
+echo "==> Assembling"
+rm -rf "$STAGED"
+mkdir -p "$STAGED/Contents/MacOS" "$STAGED/Contents/Resources"
+cp build/Glance "$STAGED/Contents/MacOS/Glance"
+cp build/Glance.icns "$STAGED/Contents/Resources/Glance.icns"
+cp assets/Info.plist "$STAGED/Contents/Info.plist"
+plutil -lint "$STAGED/Contents/Info.plist"
 
 echo "==> Signing"
-codesign --force --deep --sign - "$APP"
+codesign --force --deep --sign - "$STAGED"
+codesign --verify --deep --strict "$STAGED"
+
+echo "==> Replacing $APP"
+if [ -e "$APP" ]; then
+    # One step: at no moment is there no app, or half of one. The old one ends up in $STAGED.
+    cat > build/swap.swift <<'SWIFT'
+import Darwin
+
+let paths = CommandLine.arguments
+guard renamex_np(paths[1], paths[2], UInt32(RENAME_SWAP)) == 0 else {
+    perror("swapping \(paths[1]) and \(paths[2])")
+    exit(1)
+}
+SWIFT
+    swift build/swap.swift "$STAGED" "$APP"
+else
+    mv "$STAGED" "$APP"
+fi
 codesign --verify --deep --strict "$APP"
 echo "OK: $APP"

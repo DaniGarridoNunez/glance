@@ -9,20 +9,21 @@ test "an unknown handle is refused and out values are zeroed" {
         let w: u32 = 7
         let h: u32 = 7
         let generation: u64 = 7
+        let epoch: u64 = 7
         let token: u64 = 7
         let len: u64 = 7
         assert CameraSys.start(bad) == ERR_INVALID
-        assert CameraSys.select_device(bad, 0) == ERR_INVALID
+        assert CameraSys.select_device_by_id(bad, std.bytes.of_str("demo-0")) == ERR_INVALID
         assert CameraSys.set_frozen(bad, true) == ERR_INVALID
         assert CameraSys.render_demo_frame(bad, 64, 64, 0) == ERR_INVALID
         assert CameraSys.frame_dims(bad, mut w, mut h) == ERR_INVALID && w == 0 && h == 0
         w = 7
         h = 7
-        assert CameraSys.copy_frame_bgra(bad, mut none.items.slice_mut(0, 0), 0, mut w, mut h, mut generation) == ERR_INVALID
-        assert w == 0 && h == 0 && generation == 0
+        assert CameraSys.copy_frame_bgra(bad, mut none.items.slice_mut(0, 0), 0, mut w, mut h, mut generation, mut epoch) == ERR_INVALID
+        assert w == 0 && h == 0 && generation == 0 && epoch == 0
         w = 7
         h = 7
-        assert CameraSys.capture_png(bad, mut token, mut len, mut w, mut h) == ERR_INVALID
+        assert CameraSys.capture_png(bad, 1, 0.0, mut token, mut len, mut w, mut h) == ERR_INVALID
         assert token == 0 && len == 0 && w == 0 && h == 0
         assert CameraSys.copy_thumb_rgba(bad, 64, mut none.items.slice_mut(0, 0), mut w, mut h) == ERR_INVALID
         assert !CameraSys.is_running(bad)
@@ -30,7 +31,7 @@ test "an unknown handle is refused and out values are zeroed" {
         assert CameraSys.wake_fd(bad) == -1
         assert CameraSys.drain_wake(bad) == 0
         assert CameraSys.device_count(bad) == 0
-        assert CameraSys.active_device_index(bad) == -1
+        assert CameraSys.active_device_id(bad, mut none.items.slice_mut(0, 0)) == 0
         assert CameraSys.copy_bytes(0, mut none.items.slice_mut(0, 0)) == 0
         CameraSys.free_bytes(0)
         CameraSys.stop(bad)

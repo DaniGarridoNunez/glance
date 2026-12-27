@@ -8,13 +8,13 @@
 //
 // Handles: `cam` is an opaque non-zero id from glance_cam_create. With an unknown or destroyed
 // handle, functions returning a result code give GLANCE_CAM_ERR_INVALID and zero their out values,
-// wake_fd and active_device_index give -1, and the rest return 0/false or do nothing.
+// wake_fd gives -1, and the rest return 0/false or do nothing.
 //
 // Strings are UTF-8 without a NUL. String getters return the full byte length and write only when
 // `out_len` is at least that length, so call once with a zero-length buffer to size it.
 //
 // Hardware and privacy: only start, request_permission, permission_status, refresh_devices and
-// select_device may touch AVCaptureDevice, and none of them may in demo mode. Tests, --demo and
+// select_device_by_id may touch AVCaptureDevice, and none of them may in demo mode. Tests, --demo and
 // --headless-render call glance_cam_set_demo_mode(cam, true) straight after create.
 
 #ifndef GLANCE_CAMERA_BRIDGE_H
@@ -30,10 +30,11 @@
 #define GLANCE_CAM_ERR_NO_FRAME          (-2) // No frame has arrived yet.
 #define GLANCE_CAM_ERR_BUFFER_TOO_SMALL  (-3) // The out dimensions hold the required size.
 #define GLANCE_CAM_ERR_PERMISSION        (-4) // Not authorized.
-#define GLANCE_CAM_ERR_NO_DEVICE         (-5) // No camera, or index out of range.
+#define GLANCE_CAM_ERR_NO_DEVICE         (-5) // No camera, or none with that id.
 #define GLANCE_CAM_ERR_NO_USAGE_TEXT     (-6) // NSCameraUsageDescription is missing; see request_permission.
 #define GLANCE_CAM_ERR_FAILED            (-7) // The system refused; see glance_cam_last_error.
 #define GLANCE_CAM_ERR_UNSUPPORTED       (-8) // Not implemented by this build.
+#define GLANCE_CAM_ERR_STALE             (-9) // The camera changed since the frame asked for.
 
 // glance_cam_permission_status. Values match AVAuthorizationStatus.
 #define GLANCE_CAM_PERMISSION_NOT_DETERMINED 0u
@@ -82,7 +83,8 @@ void glance_cam_destroy(uint64_t cam);
 // Never prompts: returns ERR_PERMISSION unless authorized. In demo mode it moves straight to
 // SESSION_RUNNING, and frames then come only from render_demo_frame.
 int32_t glance_cam_start(uint64_t cam);
-// Stops capture and turns the camera light off. The last frame stays readable. Idempotent.
+// Stops capture and turns the camera light off. The last frame stays readable, but it can no longer
+// be captured. Idempotent.
 void glance_cam_stop(uint64_t cam);
 // True in SESSION_STARTING and SESSION_RUNNING.
 bool glance_cam_is_running(uint64_t cam);
@@ -104,7 +106,8 @@ uint32_t glance_cam_drain_wake(uint64_t cam);
 // A PERMISSION_* value. Never prompts. In demo mode always AUTHORIZED, without asking the system.
 uint32_t glance_cam_permission_status(uint64_t cam);
 // Shows the system prompt when the status is NOT_DETERMINED and reports through EVENT_PERMISSION.
-// Otherwise returns OK and does nothing. macOS kills a process that asks without an
+// Otherwise returns OK and does nothing. While the camera is not allowed, coming back to the app
+// also raises EVENT_PERMISSION if the answer changed in System Settings meanwhile. macOS kills a process that asks without an
 // NSCameraUsageDescription, so this checks the main bundle first and returns ERR_NO_USAGE_TEXT.
 int32_t glance_cam_request_permission(uint64_t cam);
 // Opens System Settings at Privacy & Security > Camera. (ui.desktop.open_url refuses that scheme.)
@@ -112,16 +115,18 @@ bool glance_cam_open_privacy_settings(void);
 
 // ---- Cameras ----
 
-// The cached list; indices hold until refresh_devices or EVENT_DEVICES. In demo mode there are two
-// fixed cameras, ids "demo-0" and "demo-1".
+// The cached list; indices hold until refresh_devices or EVENT_DEVICES, and are only for reading it.
+// In demo mode there are two fixed cameras, ids "demo-0" and "demo-1".
 uint32_t glance_cam_device_count(uint64_t cam);
 // The stable unique id (AVCaptureDevice.uniqueID); length 0 when out of range.
 size_t glance_cam_device_id(uint64_t cam, uint32_t index, uint8_t *out, size_t out_len);
 size_t glance_cam_device_name(uint64_t cam, uint32_t index, uint8_t *out, size_t out_len);
-// The index of the selected camera, or -1 when there is none.
-int32_t glance_cam_active_device_index(uint64_t cam);
-// Selects a camera, switching without a stop/start if running. Clears a freeze.
-int32_t glance_cam_select_device(uint64_t cam, uint32_t index);
+// The id of the selected camera; length 0 when there is none in the list.
+size_t glance_cam_active_device_id(uint64_t cam, uint8_t *out, size_t out_len);
+// Selects a camera by its unique id, switching without a stop/start if running. Clears a freeze.
+// ERR_NO_DEVICE when no camera in the list has that id. Changing the camera drops the stored frame
+// and starts a new epoch: a running session is SESSION_STARTING until the new camera delivers.
+int32_t glance_cam_select_device_by_id(uint64_t cam, const uint8_t *id, size_t id_len);
 // Re-reads the camera list and returns its length. Keeps the active camera by id.
 uint32_t glance_cam_refresh_devices(uint64_t cam);
 
@@ -129,6 +134,7 @@ uint32_t glance_cam_refresh_devices(uint64_t cam);
 //
 // The bridge stores raw frames. Mirror and zoom are applied on the way out, identically to live and
 // frozen frames, by copy_frame_bgra and capture_png alike, so the saved photo matches the screen.
+// capture_png also crops to the shape of the window.
 // Each setter bumps frame_generation and raises EVENT_FRAME when it changes the output.
 
 // true: natural mirror. false: True View, as others see you.
@@ -140,6 +146,9 @@ float glance_cam_set_zoom(uint64_t cam, float zoom);
 int32_t glance_cam_set_frozen(uint64_t cam, bool frozen);
 
 // ---- Frames ----
+//
+// An epoch is one run of one camera. Starting, stopping, switching, losing a camera and failing each
+// begin a new one, so a frame's epoch says which run it came from.
 
 // Starts at 0 (no frame) and increases whenever copy_frame_bgra would give a different picture.
 uint64_t glance_cam_frame_generation(uint64_t cam);
@@ -149,19 +158,23 @@ int32_t glance_cam_frame_dims(uint64_t cam, uint32_t *out_w, uint32_t *out_h);
 // Copies the current picture, mirrored and zoomed, as top-down sRGB BGRA8 with alpha 255.
 // `stride` is bytes per row; 0 means tight (width * 4), which ui.Window.upload_external needs.
 // Requires dst_len >= stride * (h - 1) + w * 4 and a stride that is a multiple of 4 and >= w * 4.
-// Writes the size and generation actually copied; on ERR_BUFFER_TOO_SMALL writes the size needed
+// Writes the size, generation and epoch actually copied; on ERR_BUFFER_TOO_SMALL writes the size needed
 // and leaves dst alone. The size can change between calls, so trust these outputs, not frame_dims.
 int32_t glance_cam_copy_frame_bgra(uint64_t cam, uint8_t *dst, size_t dst_len, uint32_t stride,
-                                   uint32_t *out_w, uint32_t *out_h, uint64_t *out_generation);
+                                   uint32_t *out_w, uint32_t *out_h, uint64_t *out_generation,
+                                   uint64_t *out_epoch);
 
 // ---- Photos ----
 
-// Encodes the current picture (exactly what copy_frame_bgra gives) as an sRGB PNG. On OK writes a
-// non-zero token owning the bytes, their length and the pixel size. Read them with copy_bytes, then
-// call free_bytes once. On failure writes zeros. Encoding blocks the caller for a noticeable part
-// of a frame, so start the flash first.
-int32_t glance_cam_capture_png(uint64_t cam, uint64_t *out_token, uint64_t *out_len,
-                               uint32_t *out_w, uint32_t *out_h);
+// Encodes the current picture as an sRGB PNG: what copy_frame_bgra gives, cropped around its centre
+// to `aspect` (width / height), or whole when `aspect` is 0, negative or not finite. Sides stay even.
+// `epoch` is the one copy_frame_bgra gave for the picture on screen; ERR_STALE when the camera has
+// changed since, so a photo never comes from a camera that is gone. On OK writes a non-zero token
+// owning the bytes, their length and the pixel size. Read them with copy_bytes, then call free_bytes
+// once. On failure writes zeros. Encoding blocks the caller for a noticeable part of a frame, so
+// start the flash first.
+int32_t glance_cam_capture_png(uint64_t cam, uint64_t epoch, float aspect, uint64_t *out_token,
+                               uint64_t *out_len, uint32_t *out_w, uint32_t *out_h);
 // Copies the token's bytes; returns the count, or 0 for an unknown token or a short buffer.
 size_t glance_cam_copy_bytes(uint64_t token, uint8_t *dst, size_t dst_len);
 // Frees a token. Ignores 0 and tokens already freed.
@@ -174,6 +187,12 @@ int32_t glance_cam_copy_thumb_rgba(uint64_t cam, uint32_t max_edge, uint8_t *dst
                                    uint32_t *out_w, uint32_t *out_h);
 // Local wall-clock time as "YYYY-MM-DD-HHMMSS", safe in a file name. (std.time is UTC only.)
 size_t glance_cam_local_timestamp(uint8_t *out, size_t out_len);
+
+// ---- Files ----
+
+// Moves the file at the UTF-8 `path` to the Trash, where Finder can put it back. Returns 0, or a
+// positive errno: ENOENT when there is no such file.
+int32_t glance_cam_trash_file(const uint8_t *path, size_t path_len);
 
 // ---- Sound ----
 

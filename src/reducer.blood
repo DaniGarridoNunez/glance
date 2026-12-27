@@ -7,7 +7,10 @@
 ///   knows whether they worked. It answers with `.ShowToast`, and with nothing when the user cancels
 ///   the save dialog.
 /// - `.DeletePhoto` leaves the photo in place until `glance.live` answers `.PhotoDeleted`, or
-///   `.ShowToast` when the file could not be deleted.
+///   `.ShowToast` when the file could not be moved to the Trash.
+///
+/// A photo is always of the camera that was on screen: `.CapturePhoto` carries its epoch, and losing or
+/// changing the camera takes back one that is still waiting.
 namespace glance.reducer
 
 /// Seconds at the end of a countdown that tick.
@@ -24,29 +27,31 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
         .CancelCountdown => cancel_countdown(mut s)
         .SetTimer { preset } => set_timer(mut s, preset)
         .EditCustomTimer => {
-            let secs = if s.timer is .Custom(n) { glance.clamp_custom_secs(n) } else { glance.CUSTOM_TIMER_DEFAULT_SECS }
             open_popover(mut s, .Timer)
-            s.timer_draft = glance.TimerDraft { editing: true, text: "$secs", secs }
+            s.timer_draft.editing = true
         }
         .CustomTimerText { text } => {
-            s.timer_draft.text = timer_digits(text)
-            s.timer_draft.secs = draft_secs(s.timer_draft)
+            if s.timer_draft.editing {
+                s.timer_draft.text = timer_digits(text)
+                s.timer_draft.secs = draft_secs(s.timer_draft)
+            }
         }
         .CustomTimerStep { delta } => {
             let lo = glance.CUSTOM_TIMER_MIN_SECS.to_i64()
             let hi = glance.CUSTOM_TIMER_MAX_SECS.to_i64()
             let secs = std.num.clamp(s.timer_draft.secs.to_i64() + delta.to_i64(), lo, hi).to_u32()
-            s.timer_draft.secs = secs
-            s.timer_draft.text = "$secs"
+            if !(s.popover is .Timer) { open_popover(mut s, .Timer) }
+            // Editing, so that Return sets this length instead of taking a photo with the old one.
+            s.timer_draft = glance.TimerDraft { editing: true, text: "$secs", secs }
         }
         .CommitCustomTimer => set_timer(mut s, .Custom { secs: draft_secs(s.timer_draft) })
-        .CancelCustomTimer => { s.timer_draft.editing = false }
+        .CancelCustomTimer => drop_draft(mut s)
 
         .ToggleMirror => {
             s.mirrored = !s.mirrored
             s.effects.push(.SetMirrored { on: s.mirrored })
             haptic(mut s, ui.HAPTIC_LEVEL_CHANGE)
-            info(mut s, if s.mirrored { "Mirror View" } else { "As Others See You" })
+            setting(mut s, if s.mirrored { "Mirror View" } else { "As Others See You" })
         }
         .ToggleFreeze => toggle_freeze(mut s)
         .CycleRingLight => set_ring_light(mut s, s.ring_light.next())
@@ -56,7 +61,7 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
         .ToggleAspect => {
             s.aspect = s.aspect.toggled()
             haptic(mut s, ui.HAPTIC_ALIGNMENT)
-            info(mut s, if s.aspect is .Fill { "Fill" } else { "Fit" })
+            setting(mut s, if s.aspect is .Fill { "Fill" } else { "Fit" })
         }
         .SetZoom { zoom } => set_zoom(mut s, zoom)
         .ZoomStep { steps } => {
@@ -69,22 +74,16 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
             s.pinned = !s.pinned
             s.effects.push(.SetPinned { on: s.pinned })
             haptic(mut s, ui.HAPTIC_LEVEL_CHANGE)
-            info(mut s, if s.pinned { "Pinned on top" } else { "Unpinned" })
-        }
-        .ToggleHideFromShare => {
-            s.hidden_from_share = !s.hidden_from_share
-            s.effects.push(.SetHiddenFromShare { on: s.hidden_from_share })
-            haptic(mut s, ui.HAPTIC_LEVEL_CHANGE)
-            info(mut s, if s.hidden_from_share { "Hidden from screen share" } else { "Visible in screen share" })
+            setting(mut s, if s.pinned { "Pinned on top" } else { "Unpinned" })
         }
         .ToggleMute => {
             s.muted = !s.muted
             haptic(mut s, ui.HAPTIC_ALIGNMENT)
-            info(mut s, if s.muted { "Sound off" } else { "Sound on" })
+            setting(mut s, if s.muted { "Sound off" } else { "Sound on" })
         }
 
         .NextCamera => next_camera(mut s)
-        .SelectCamera { index } => select_camera(mut s, index)
+        .SelectCamera { id } => select_camera(mut s, id)
         .RefreshCameras => s.effects.push(.RefreshCameras)
         .RetryCamera => {
             set_status(mut s, .Starting)
@@ -98,33 +97,55 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
         .ClosePopover => close_popover(mut s)
         .ToggleShortcuts => {
             s.shortcuts_open = !s.shortcuts_open
-            if s.shortcuts_open { close_popover(mut s) }
+            s.confirm_delete = false
+            if s.shortcuts_open {
+                cancel_countdown(mut s)
+                close_popover(mut s)
+            }
         }
         .Escape => escape(mut s)
 
         .OpenPreview => { if s.last_photo.is_some() { open_preview(mut s) } }
-        .ClosePreview => { s.preview_open = false }
-        .CopyPhoto => { if s.last_photo is .Some(p) { s.effects.push(.CopyPhoto { path: p.path.clone() }) } }
-        .RevealPhoto => { if s.last_photo is .Some(p) { s.effects.push(.RevealPhoto { path: p.path.clone() }) } }
+        .ClosePreview => close_preview(mut s)
+        .CopyPhoto => {
+            s.confirm_delete = false
+            if s.last_photo is .Some(p) { s.effects.push(.CopyPhoto { path: p.path.clone() }) }
+        }
+        .RevealPhoto => {
+            s.confirm_delete = false
+            if s.last_photo is .Some(p) { s.effects.push(.RevealPhoto { path: p.path.clone() }) }
+        }
         .SavePhotoAs => {
+            s.confirm_delete = false
             if s.last_photo is .Some(p) {
+                // The save window holds everything else up, and a photo then would be a surprise.
+                cancel_countdown(mut s)
                 s.effects.push(.SavePhotoAs { path: p.path.clone(), file_name: p.file_name.clone() })
             }
         }
-        .DeletePhoto => { if s.last_photo is .Some(p) { s.effects.push(.DeletePhoto { path: p.path.clone() }) } }
+        .DeletePhoto => {
+            if s.last_photo is .Some(p) {
+                if s.confirm_delete { s.effects.push(.DeletePhoto { path: p.path.clone() }) }
+                s.confirm_delete = !s.confirm_delete
+            }
+        }
 
         .CameraStatusChanged { status } => set_status(mut s, move status)
         .DevicesChanged { devices, active } => {
-            let count = devices.len()
             s.devices = move devices
-            s.active_device = if active is .Some(i) && i.to_u64() < count { .Some(i) } else { .None }
+            s.active_device = move active
+            if s.active_index().is_none() { s.active_device = .None }
         }
-        .FeedUploaded { width, height } => {
+        .FeedUploaded { width, height, epoch } => {
             s.feed_w = width
             s.feed_h = height
+            s.feed_epoch = epoch
         }
         .PhotoSaved { photo, thumb } => {
             s.capturing = false
+            s.confirm_delete = false
+            // After a timer nobody has touched anything for a while, and the new photo should be seen.
+            s.last_activity_ns = s.now_ns
             toast(mut s, "Saved ${photo.file_name}", .Success)
             s.last_photo = .Some(move photo)
             s.thumb = thumb
@@ -136,8 +157,8 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
         .PhotoDeleted => {
             s.last_photo = .None
             s.thumb = .None
-            s.preview_open = false
-            info(mut s, "Photo deleted")
+            close_preview(mut s)
+            info(mut s, "Moved to Trash")
         }
         .ShowToast { message, kind } => toast(mut s, move message, kind)
 
@@ -157,6 +178,17 @@ fn toast(mut s: glance.AppState, move message: str, kind: glance.ToastKind) {
 }
 
 fn info(mut s: glance.AppState, move message: str) { toast(mut s, move message, .Info) }
+
+/// Says what a setting is now, unless Quick Tools is open: it shows every setting itself, and in a
+/// small window the toast would cover it.
+fn setting(mut s: glance.AppState, move message: str) {
+    if !(s.popover is .Tools) {
+        info(mut s, move message)
+    } else if s.toast is .Some(t) && t.kind is .Info {
+        // It may be about the value just changed.
+        s.toast = .None
+    }
+}
 
 fn announce_second(mut s: glance.AppState) {
     haptic(mut s, ui.HAPTIC_ALIGNMENT)
@@ -209,7 +241,20 @@ fn capture(mut s: glance.AppState) {
     s.flash_started_ns = .Some(s.now_ns)
     haptic(mut s, ui.HAPTIC_GENERIC)
     if !s.muted { s.effects.push(.PlayShutter) }
-    s.effects.push(.CapturePhoto)
+    s.effects.push(.CapturePhoto { epoch: s.feed_epoch })
+}
+
+/// Takes back a photo that has not been taken yet, with its flash and sound.
+fn uncapture(mut s: glance.AppState) {
+    s.capturing = false
+    let kept: Vec<glance.SideEffect> = []
+    let dropped = false
+    for effect in std.mem.take(mut s.effects) {
+        if effect is .CapturePhoto { dropped = true }
+        if !(effect is .CapturePhoto | .PlayShutter) { kept.push(effect.clone()) }
+    }
+    s.effects = move kept
+    if dropped { s.flash_started_ns = .None }
 }
 
 fn cancel_countdown(mut s: glance.AppState) {
@@ -227,6 +272,12 @@ fn set_timer(mut s: glance.AppState, preset: glance.TimerPreset) {
     close_popover(mut s)
     haptic(mut s, ui.HAPTIC_ALIGNMENT)
     info(mut s, if s.timer is .Off { "Instant capture" } else { "Timer: ${s.timer.label()}" })
+}
+
+/// Forgets what was typed and not set, so the editor shows the custom timer in use, or the default.
+fn drop_draft(mut s: glance.AppState) {
+    let secs = if s.timer is .Custom(n) { glance.clamp_custom_secs(n) } else { glance.CUSTOM_TIMER_DEFAULT_SECS }
+    s.timer_draft = glance.TimerDraft { editing: false, text: "$secs", secs }
 }
 
 /// The first `MAX_TIMER_DIGITS` digits of `text`, dropping everything else.
@@ -251,26 +302,26 @@ fn toggle_freeze(mut s: glance.AppState) {
     s.frozen = !s.frozen
     s.effects.push(.SetFrozen { on: s.frozen })
     haptic(mut s, ui.HAPTIC_LEVEL_CHANGE)
-    info(mut s, if s.frozen { "Frame frozen" } else { "Live camera" })
+    setting(mut s, if s.frozen { "Frame frozen" } else { "Live camera" })
 }
 
 fn set_ring_light(mut s: glance.AppState, light: glance.RingLight) {
     s.ring_light = light
     haptic(mut s, ui.HAPTIC_ALIGNMENT)
-    info(mut s, "Ring Light: ${light.label()}")
+    setting(mut s, "Ring Light: ${light.label()}")
 }
 
 fn set_guide(mut s: glance.AppState, guide: glance.FramingGuide) {
     s.guide = guide
     haptic(mut s, ui.HAPTIC_ALIGNMENT)
-    info(mut s, "Guide: ${guide.label()}")
+    setting(mut s, "Guide: ${guide.label()}")
 }
 
 fn set_zoom(mut s: glance.AppState, zoom: f32) {
     s.zoom = glance.clamp_zoom(zoom)
     s.effects.push(.SetZoom { zoom: s.zoom })
     haptic(mut s, ui.HAPTIC_ALIGNMENT)
-    info(mut s, "Zoom ${zoom_label(s.zoom)}")
+    setting(mut s, "Zoom ${zoom_label(s.zoom)}")
 }
 
 fn zoom_hundredths(zoom: f32) -> u32 { (zoom * 100.0 + 0.5).to_u32() }
@@ -292,26 +343,35 @@ fn next_camera(mut s: glance.AppState) {
         info(mut s, "No other cameras found")
         return
     }
-    let next = if s.active_device is .Some(i) { (i.to_u64() + 1) % count } else { 0 }
-    select_camera(mut s, next.to_u32())
+    let next = if s.active_index() is .Some(i) { (i + 1) % count } else { 0 }
+    let id = s.devices[next].id.clone()
+    select_camera(mut s, id)
 }
 
-fn select_camera(mut s: glance.AppState, index: u32) {
-    if index.to_u64() >= s.devices.len() { return }
-    s.active_device = .Some(index)
+/// Until the new camera delivers a picture there is none: the last one is from another camera.
+fn select_camera(mut s: glance.AppState, id: str) {
+    let found: Option<str> = .None
+    for d in s.devices { if d.id == id { found = .Some(d.name.clone()) } }
+    let .Some(name) = move found else { return }
     close_popover(mut s)
-    s.countdown = .None
-    thaw(mut s)
-    s.effects.push(.SelectCamera { index })
-    info(mut s, s.devices[index.to_u64()].name.clone())
+    let in_use = s.status.is_live() && s.active_device is .Some(now) && now == id
+    if !in_use {
+        s.active_device = .Some(id.clone())
+        set_status(mut s, .Starting)
+        s.effects.push(.SelectCamera { id: id.clone() })
+    }
+    info(mut s, move name)
 }
 
-/// Without a live picture there is nothing to count down to, save or hold frozen.
+/// Without a live picture there is nothing to count down to, save or hold frozen, and the last one
+/// must not pass for what the camera sees.
 fn set_status(mut s: glance.AppState, move status: glance.CameraStatus) {
     s.status = move status
     if s.status.is_live() { return }
     s.countdown = .None
-    s.capturing = false
+    s.feed_w = 0
+    s.feed_h = 0
+    uncapture(mut s)
     thaw(mut s)
 }
 
@@ -324,21 +384,30 @@ fn thaw(mut s: glance.AppState) {
 
 // ---- Interface ----
 
+/// Opening anything over the picture ends a countdown: nobody wants a photo of themselves choosing.
 fn open_popover(mut s: glance.AppState, popover: glance.Popover) {
+    cancel_countdown(mut s)
     s.popover = popover
-    s.timer_draft.editing = false
+    drop_draft(mut s)
     s.shortcuts_open = false
 }
 
 fn close_popover(mut s: glance.AppState) {
     s.popover = .None
-    s.timer_draft.editing = false
+    drop_draft(mut s)
 }
 
 fn open_preview(mut s: glance.AppState) {
+    cancel_countdown(mut s)
     s.preview_open = true
+    s.confirm_delete = false
     s.shortcuts_open = false
     close_popover(mut s)
+}
+
+fn close_preview(mut s: glance.AppState) {
+    s.preview_open = false
+    s.confirm_delete = false
 }
 
 /// Dismisses the one thing in front.
@@ -346,13 +415,15 @@ fn escape(mut s: glance.AppState) {
     if s.countdown.is_some() {
         cancel_countdown(mut s)
     } else if s.timer_draft.editing {
-        s.timer_draft.editing = false
+        drop_draft(mut s)
     } else if !(s.popover is .None) {
         close_popover(mut s)
     } else if s.shortcuts_open {
         s.shortcuts_open = false
+    } else if s.confirm_delete {
+        s.confirm_delete = false
     } else if s.preview_open {
-        s.preview_open = false
+        close_preview(mut s)
     } else if s.frozen {
         toggle_freeze(mut s)
     }

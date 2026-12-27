@@ -25,13 +25,17 @@ The app is signed for your own Mac only. macOS may ask for the camera again afte
 
 ## What it does
 
-- **Mirror or True View.** See yourself as in a mirror, or as others see you. Photos match the screen.
-- **Photos.** Saved as PNG in `~/Pictures/Glance`. The camera stays live, so you can take several in a
-  row; click the thumbnail to copy, reveal, save elsewhere or delete the last one.
-- **Timer.** 3, 5, 7 or 10 seconds, or any length up to 60. The countdown stays clear of your face.
+- **Mirror or True View.** See yourself as in a mirror, or as others see you.
+- **Photos hold what you see.** In Fill, a photo is cropped to the window; in Fit, it is the whole
+  picture. Mirroring and zoom apply too. Guides cover exactly what the photo will hold.
+- **Saved as PNG** in `~/Pictures/Glance`. The camera stays live, so you can take several in a row;
+  click the thumbnail to copy, reveal, save elsewhere or delete the last one. Delete asks once more,
+  then moves the photo to the Trash.
+- **Timer.** 3, 5, 7 or 10 seconds, or any length up to 60. The countdown stays clear of your face,
+  and opening a menu or the last photo cancels it.
 - **Ring light.** Lights your face from the edges of the window: neutral, warm or cool.
 - **Freeze, zoom and framing guides** for checking details and lining up a shot.
-- **Stay on top** of other windows, or **hide from screen sharing** during a call.
+- **Stay on top** of other windows.
 - The controls fade away when you stop moving the pointer.
 
 ## Keyboard
@@ -49,7 +53,6 @@ The app is signed for your own Mac only. macOS may ask for the camera again afte
 | + − | Zoom |
 | C | Next camera |
 | P | Keep on top |
-| H | Hide from screen sharing |
 | S | Sound on or off |
 | ⌘C | Copy the last photo |
 | ⌘S | Save the last photo as… |
@@ -57,22 +60,27 @@ The app is signed for your own Mac only. macOS may ask for the camera again afte
 | Esc | Cancel or close |
 | ⌘Q | Quit |
 
+Holding a key down acts once, except for + and −, which go on zooming.
+
 ## Development
 
 ```sh
 blood check
 blood lint
 blood test
+./scripts/test_native.sh
 ```
 
-No test touches the camera. To look at the interface without opening a window, draw a scene to a PNG:
+The last one tests the camera bridge against a scripted capture session. No test touches the camera.
+
+To look at the interface without opening a window, draw a scene to a PNG:
 
 ```sh
 build/Glance --headless-render out.png --scene countdown --width 960 --height 640
 ```
 
 Scenes: `default`, `trueview`, `timer`, `custom_timer`, `countdown`, `ringlight`, `eyeline`, `preview`,
-`shortcuts`, `permission`, `tools`.
+`shortcuts`, `permission`, `tools`, `fit`, `delete`.
 
 | File | Holds |
 |---|---|
@@ -81,5 +89,5 @@ Scenes: `default`, `trueview`, `timer`, `custom_timer`, `countdown`, `ringlight`
 | `src/view.blood`, `src/theme.blood` | The interface |
 | `src/live.blood` | The window loop, which performs the side effects |
 | `src/camera.blood`, `native/` | The camera |
-| `src/storage.blood` | Photo files, clipboard and Finder |
+| `src/storage.blood` | Photo files, the Trash, clipboard and Finder |
 | `src/scenes.blood`, `src/cli.blood` | Off-screen renders and the command line |

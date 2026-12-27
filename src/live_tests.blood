@@ -29,13 +29,13 @@ test "the demo starts live, with its cameras and a picture" {
         assert sh.is_open()
         let l = started(mut sh)
         assert l.s.status is .Live
-        assert l.s.devices.len() == 2 && l.s.active_device == .Some(0)
+        assert l.s.devices.len() == 2 && l.s.active_device == .Some("fake-0")
         assert l.s.feed_w == DEMO_W && l.s.feed_h == DEMO_H
     }
 }
 
 test "photos are saved, share one texture and are deleted" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()
@@ -53,7 +53,7 @@ test "photos are saved, share one texture and are deleted" {
         let dir = "$HOME/Pictures/Glance"
         assert std.sys.Fs.list(dir)?.len() == 3
         let .Some(photo) = l.s.last_photo.clone() else { assert false; return }
-        assert photo.path == "$dir/Glance-2026-01-02-030405-3.png" && photo.width == DEMO_W
+        assert photo.path == "$dir/Glance-2026-01-02-030405-3.png"
 
         send(mut l, .CopyPhoto)
         send(mut l, .RevealPhoto)
@@ -63,14 +63,16 @@ test "photos are saved, share one texture and are deleted" {
         assert l.s.toast is .Some(t) && t.message == "Copied to clipboard"
 
         send(mut l, .DeletePhoto)
+        send(mut l, .DeletePhoto)
         perform_all(mut l, mut w, mut sh)
         assert l.s.last_photo.is_none() && l.s.thumb.is_none()
         assert !std.sys.Fs.exists(photo.path)?
+        assert std.sys.Fs.exists("${glance.storage.TEST_TRASH}/${photo.file_name}")?
     }
 }
 
 test "deleting a photo that is already gone still clears it" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()
@@ -81,13 +83,14 @@ test "deleting a photo that is already gone still clears it" {
         let .Some(photo) = l.s.last_photo.clone() else { assert false; return }
         std.sys.Fs.remove(photo.path)?
         send(mut l, .DeletePhoto)
+        send(mut l, .DeletePhoto)
         perform_all(mut l, mut w, mut sh)
         assert l.s.last_photo.is_none()
     }
 }
 
 test "a photo that can't be taken or saved says so and frees the shutter" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
@@ -136,16 +139,16 @@ test "choosing a camera after an error starts it" {
         glance.camera.CameraFake.camera({ mut f => { f.session = glance.camera.SESSION_ERROR; f.events.session = true } })
         hear_camera(mut l, mut sh)
         assert l.s.status is .Error
-        select_camera(mut l, 1)
-        assert l.s.status is .Live && l.s.active_device == .Some(1)
-        select_camera(mut l, 9)
+        select_camera(mut l, "fake-1")
+        assert l.s.status is .Live && l.s.active_device == .Some("fake-1")
+        select_camera(mut l, "gone")
         assert l.s.toast is .Some(t) && t.kind is .Failure
-        assert l.s.active_device == .Some(1)
+        assert l.s.active_device == .Some("fake-1")
     }
 }
 
 test "a freeze the camera refuses is taken back" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
@@ -158,7 +161,7 @@ test "a freeze the camera refuses is taken back" {
 }
 
 test "mirroring a frozen picture shows at once" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
@@ -201,5 +204,199 @@ test "pointer and keys count as touching, resizes do not" {
     assert !touched([ev])
     for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_SCROLL, ui.engine.EV_KEY, ui.engine.EV_TEXT] {
         assert touched([ev, ui.engine.HostEvent { kind, ..ev }])
+    }
+}
+
+// ---- Photos only of the camera on screen ----
+
+/// How often the camera was asked for a photo.
+fn captures() -> u64 needs { glance.camera.CameraFake } {
+    let n: u64 = 0
+    glance.camera.CameraFake.camera({ mut f => for call in f.calls { if call == "capture_png" { n += 1 } } })
+    n
+}
+
+/// Counting down, one turn of the loop before the photo.
+fn nearly_due(mut l: Live) needs { ui.WindowHost } {
+    send(mut l, .SetTimer { preset: .Sec3 })
+    send(mut l, .Shutter)
+    let _ = glance.reducer.take_effects(mut l.s)
+    assert l.s.countdown.is_some()
+}
+
+test "a camera unplugged as the countdown ends takes no photo" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        nearly_due(mut l)
+        // The loop's own order: the clock, the camera, then the work.
+        l.advance(l.s.now_ns + 3 * glance.NS_PER_SEC, false)
+        assert l.s.capturing
+        glance.camera.CameraFake.camera({ mut f => {
+            f.devices = [glance.CameraDevice { id: "fake-1", name: "Spare Camera" }]
+            f.epoch += 1
+            f.raw_w = 0
+            f.raw_h = 0
+            f.session = glance.camera.SESSION_DISCONNECTED
+            f.events.devices = true
+            f.events.session = true
+        } })
+        hear_camera(mut l, mut sh)
+        perform_all(mut l, mut w, mut sh)
+        assert captures() == 0 && l.s.last_photo.is_none() && !l.s.capturing
+        assert l.s.status is .Disconnected
+        assert !(std.sys.Fs.exists("$HOME/Pictures/Glance")?)
+    }
+}
+
+test "after switching cameras the shutter waits for the new camera's first frame" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        let old = l.s.feed_epoch
+        send(mut l, .SelectCamera { id: "fake-1" })
+        perform_all(mut l, mut w, mut sh)
+        hear_camera(mut l, mut sh)
+        assert l.s.status is .Starting && l.s.feed_w == 0 && !l.s.can_shoot()
+        send(mut l, .Shutter)
+        perform_all(mut l, mut w, mut sh)
+        assert captures() == 0
+
+        l.demo_due_ns = 0
+        next_demo_frame(mut l, mut sh)
+        hear_camera(mut l, mut sh)
+        assert l.s.status is .Live && l.s.feed_epoch > old && l.s.can_shoot()
+
+        // Were a photo of the old picture still asked for, the camera would refuse it.
+        l.s.effects.push(.CapturePhoto { epoch: old })
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.last_photo.is_none() && l.s.toast is .Some(t) && t.kind is .Failure
+        assert !(std.sys.Fs.exists("$HOME/Pictures/Glance")?)
+
+        send(mut l, .Shutter)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.last_photo.is_some()
+    }
+}
+
+test "cameras that swap places are still chosen by name" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        // Asked for by a click on the list as it was; the list has changed by the time it is done.
+        send(mut l, .SelectCamera { id: "fake-1" })
+        glance.camera.CameraFake.camera({ mut f => f.devices = [
+            glance.CameraDevice { id: "new", name: "New" }
+            glance.CameraDevice { id: "fake-1", name: "Spare Camera" }
+            glance.CameraDevice { id: "fake-0", name: "Fake Camera" }
+        ] })
+        perform_all(mut l, mut w, mut sh)
+        hear_camera(mut l, mut sh)
+        assert l.s.active_device == .Some("fake-1") && l.s.active_index() == .Some(1)
+    }
+}
+
+test "a photo holds what the window shows" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        // The window is 4:3 and the camera 16:9, so Fill cuts the sides off.
+        for want in [(glance.AspectMode.Fill, 960u32), (glance.AspectMode.Fit, 1280u32)] {
+            let (aspect, width) = want
+            if l.s.aspect != aspect { send(mut l, .ToggleAspect) }
+            send(mut l, .Shutter)
+            perform_all(mut l, mut w, mut sh)
+            let .Some(photo) = l.s.last_photo.clone() else { assert false; return }
+            assert photo.width == width && photo.height == 720
+            let saved = image.png_decode(std.sys.Fs.read(photo.path)?, image.Caps {}, .Libpng)?
+            assert saved.w == width && saved.h == 720
+            let .Some(thumb) = l.s.thumb else { assert false; return }
+            // The same shape, to the pixel.
+            assert (thumb.width.to_f32() / thumb.height.to_f32() - width.to_f32() / 720.0).abs() < 0.01
+        }
+    }
+}
+
+// ---- Permission ----
+
+test "Retry starts the camera once it is allowed" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = Live.new(glance.AppState.new(ui.WindowHost.now_ns()), false)
+        glance.camera.CameraHost.open(false)?
+        glance.camera.CameraFake.camera({ mut f => f.permission = .Denied })
+        begin_camera(mut l)
+        assert l.s.status is .PermissionDenied
+        send(mut l, .RetryCamera)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.status is .PermissionDenied
+        glance.camera.CameraFake.camera({ mut f => f.permission = .Authorized })
+        send(mut l, .RetryCamera)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.status is .Live && glance.camera.CameraHost.is_running()
+    }
+}
+
+// ---- Keys held down ----
+
+/// What the host sends for `code` typed once and then held for two repeats.
+fn held(code: i32, mods: u32 = 0) -> Vec<ui.engine.HostEvent> {
+    let first = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0, t_ns: 0 }
+    let again = ui.engine.HostEvent { mods: mods | ui.engine.MOD_REPEAT, ..first }
+    [first, again, again]
+}
+
+test "a held key acts once, and only zooming and typing a time go on" {
+    let once = "mMfFpPlLgGaAcCsStT?01234"
+    for ch in once.chars() {
+        let keys = held(ch.to_i32())
+        assert !is_idle_repeat(keys[0], false) && is_idle_repeat(keys[1], false)
+        // The same key as text rather than as a key.
+        let text = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, a: 0, b: ch.to_i32(), ..keys[1] }
+        assert is_idle_repeat(text, false)
+    }
+    // Return, Escape and Space, also while a time is typed.
+    for code in [13i32, 27, 32] { for editing in [false, true] { assert is_idle_repeat(held(code)[1], editing) } }
+    for ch in "cs".chars() { assert is_idle_repeat(held(ch.to_i32(), 1)[1], false) }
+    for ch in "+=-".chars() { assert !is_idle_repeat(held(ch.to_i32())[1], false) }
+    for ch in "0189".chars() { assert !is_idle_repeat(held(ch.to_i32())[1], true) }
+    assert !is_idle_repeat(held(127)[1], true)
+    // The arrows step the time.
+    assert !is_idle_repeat(held(63232)[1], true)
+    // Moving the pointer with a key down is no repeat.
+    assert !is_idle_repeat(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, ..held(32)[1] }, false)
+}
+
+test "holding a key down reaches the app as one press" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        paint(mut l, mut w, mut sh)
+        assert take_input(mut l, mut w, mut sh, held('m').view_of())
+        assert !l.s.mirrored
+        assert take_input(mut l, mut w, mut sh, held('+').view_of())
+        assert l.s.zoom == glance.ZOOM_MIN + 3.0 * glance.ZOOM_STEP
+        // The photo is taken between the repeats, so only ignoring them keeps it at one.
+        for e in held(32) {
+            assert take_input(mut l, mut w, mut sh, [e])
+            perform_all(mut l, mut w, mut sh)
+        }
+        assert captures() == 1
     }
 }

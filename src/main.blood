@@ -3,7 +3,7 @@ namespace glance
 
 /// Exits with 0 when done, 1 when a render failed and 2 when it could not begin.
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, glance.camera.CameraSys, glance.camera.CameraHost.Live } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, glance.camera.CameraSys, glance.camera.CameraHost.Live, glance.storage.Trash.Finder } {
         try {
             match glance.cli.parse(std.os.args())? {
                 .Live { demo } => glance.live.run(demo)

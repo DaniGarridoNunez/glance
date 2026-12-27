@@ -45,6 +45,20 @@ test "fill covers the view and fit stays inside it" {
     assert AspectMode.Fill.feed_size(0, 0, 400.0, 400.0).0 == 0.0
 }
 
+test "a photo holds the window in fill and the whole picture in fit" {
+    // A window wider than the picture, and one narrower.
+    let views: [(f32, f32); 2] = [(900.0, 400.0), (480.0, 360.0)]
+    for view in views {
+        let (vw, vh) = view
+        assert AspectMode.Fill.photo_area(1280, 720, vw, vh) == Area { x: 0.0, y: 0.0, w: vw, h: vh }
+        assert AspectMode.Fill.crop_aspect(vw, vh) == vw / vh
+        assert AspectMode.Fit.crop_aspect(vw, vh) == 0.0
+    }
+    assert AspectMode.Fit.photo_area(1280, 720, 480.0, 360.0) == Area { x: 0.0, y: 45.0, w: 480.0, h: 270.0 }
+    assert AspectMode.Fill.photo_area(0, 0, 480.0, 360.0).w == 0.0
+    assert AspectMode.Fill.crop_aspect(0.0, 0.0) == 0.0
+}
+
 test "zoom is clamped and never NaN" {
     assert clamp_zoom(0.2) == ZOOM_MIN
     assert clamp_zoom(9.0) == ZOOM_MAX
@@ -95,10 +109,10 @@ test "Msg and AppState drive a ui.Scene" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_shutter)
     w.input_with(mut s, .Activate { id: ui.key("shutter") }, draw_shutter) { mut s, move msg, move cmds =>
-        if msg is .Shutter { s.effects.push(.CapturePhoto) }
+        if msg is .Shutter { s.effects.push(.CapturePhoto { epoch: 1 }) }
         move cmds
     }
     let work = std.mem.take(mut s.effects)
-    assert work.len() == 1 && work[0] == .CapturePhoto
+    assert work.len() == 1 && work[0] == .CapturePhoto { epoch: 1 }
     assert s.effects.is_empty()
 }

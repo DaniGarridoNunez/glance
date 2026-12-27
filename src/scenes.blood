@@ -4,9 +4,9 @@ namespace glance.scenes
 /// The moment every scene shows. Frames depend only on this, so renders repeat exactly.
 const NOW_NS: u64 = 100_000_000_000
 
-pub const NAMES: [str; 11] = [
+pub const NAMES: [str; 13] = [
     "default", "trueview", "timer", "custom_timer", "countdown", "ringlight",
-    "eyeline", "preview", "shortcuts", "permission", "tools",
+    "eyeline", "preview", "shortcuts", "permission", "tools", "fit", "delete",
 ]
 
 /// The state of scene `name`, without its pictures; `.None` when there is no such scene.
@@ -29,12 +29,17 @@ pub fn state_of(name: str) -> Option<glance.AppState> {
         }
         "ringlight" => { s.ring_light = .Warm }
         "eyeline" => { s.guide = .EyeLine }
-        "preview" => {
+        "fit" => {
+            s.aspect = .Fit
+            s.guide = .Thirds
+        }
+        "preview" | "delete" => {
             s.last_photo = .Some(glance.CapturedPhoto {
                 path: "/nowhere/Glance-2026-12-27-094100.png", file_name: "Glance-2026-12-27-094100.png"
                 width: glance.live.DEMO_W, height: glance.live.DEMO_H, size_bytes: 1_240_000, timestamp_label: "2026-12-27-094100"
             })
             s.preview_open = true
+            s.confirm_delete = name == "delete"
         }
         "shortcuts" => { s.shortcuts_open = true }
         "permission" => { s.status = .PermissionDenied }
@@ -59,7 +64,7 @@ pub fn render(shot: glance.cli.Shot) -> u8 needs { ui.WindowHost, glance.camera.
     defer sh.close()
 
     defer glance.camera.CameraHost.close()
-    try { add_pictures(mut s, mut sh)? } catch {
+    try { add_pictures(mut s, mut sh, width, height)? } catch {
         e => { std.sys.Stdio.eprintln("Glance: ${e.message()}"); return 1 }
     }
     if s.status.is_live() && s.feed_w == 0 {
@@ -82,7 +87,7 @@ pub fn render(shot: glance.cli.Shot) -> u8 needs { ui.WindowHost, glance.camera.
     0
 }
 
-fn add_pictures(mut s: glance.AppState, mut sh: ui.Window) needs { ui.WindowHost, glance.camera.CameraHost } fails { glance.camera.CameraError } {
+fn add_pictures(mut s: glance.AppState, mut sh: ui.Window, width: f32, height: f32) needs { ui.WindowHost, glance.camera.CameraHost } fails { glance.camera.CameraError } {
     if !s.status.is_live() { return }
     glance.camera.CameraHost.open(true)?
     glance.camera.CameraHost.start()?
@@ -93,7 +98,13 @@ fn add_pictures(mut s: glance.AppState, mut sh: ui.Window) needs { ui.WindowHost
     glance.live.pull_frame(mut l, mut sh)
     s.feed_w = l.s.feed_w
     s.feed_h = l.s.feed_h
+    s.feed_epoch = l.s.feed_epoch
     s.devices = glance.camera.CameraHost.list_devices()
-    s.active_device = glance.camera.CameraHost.active_device_index()
-    if s.last_photo.is_some() { s.thumb = glance.live.upload_thumb(.None, mut sh) }
+    s.active_device = glance.camera.CameraHost.active_device_id()
+    if s.last_photo is .Some(photo) {
+        // Really taken, so that the preview shows what would be saved.
+        let shot = glance.camera.CameraHost.capture_png(s.feed_epoch, s.aspect.crop_aspect(width, height))?
+        s.last_photo = .Some(glance.CapturedPhoto { width: shot.width, height: shot.height, ..photo.clone() })
+        s.thumb = glance.live.upload_thumb(.None, mut sh)
+    }
 }

@@ -2,15 +2,18 @@
 ///
 /// From back to front: the picture; the ring light, guides and flash, which never take a click; the
 /// HUD (top bar and dock); then at most one of a popover, a sheet or the camera status card. Frosted
-/// surfaces at once: the dock, the camera capsule, the countdown disc and one card, so at most 4.
+/// surfaces at once: the dock, the camera capsule, the countdown and one card, so at most 4.
 ///
 /// Every button is an `"action"` child of the node named for it, for example
 /// `dock_key("shutter").child("action")` in the tests.
 namespace glance.view
 
-/// Narrower than this, the dock and top bar show fewer words, and Guide, Pin and Private live only in
-/// Quick Tools.
+/// Narrower than this, the dock and top bar show fewer words, and Guide and Pin live only in Quick
+/// Tools.
 pub const FULL_MIN_W: f32 = 820.0
+/// Smaller than this either way, the countdown is a pill: its disc would cover the face.
+pub const DISC_MIN_W: f32 = 600.0
+pub const DISC_MIN_H: f32 = 600.0
 
 const TIMER_CHIPS: [glance.TimerPreset; 5] = [.Off, .Sec3, .Sec5, .Sec7, .Sec10]
 const ZOOM_CHIPS: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 2.5]
@@ -66,7 +69,7 @@ pub fn draw(s: glance.AppState, mut v: ui.View<glance.Msg>) {
     v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
         feed(s, f, mut v)
         if s.ring_light.rgb() is .Some(rgb) { ring(rgb, f, mut v) }
-        guides(s.guide, f, mut v)
+        guides(s, f, mut v)
         flash(s.flash_opacity(), mut v)
         if s.countdown is .Some(cd) { countdown(cd, s.now_ns, f, mut v) }
         if !(s.popover is .None) { outside(mut v) }
@@ -78,7 +81,7 @@ pub fn draw(s: glance.AppState, mut v: ui.View<glance.Msg>) {
         if s.shortcuts_open {
             shortcuts(f, mut v)
         } else if s.preview_open && s.last_photo is .Some(photo) {
-            preview(photo, s.thumb, f, mut v)
+            preview(photo, s.thumb, s.confirm_delete, f, mut v)
         } else {
             match s.popover {
                 .Timer => timer_popover(s, f, mut v)
@@ -88,7 +91,7 @@ pub fn draw(s: glance.AppState, mut v: ui.View<glance.Msg>) {
             }
         }
         if s.toast is .Some(t) {
-            if !t.is_expired(s.now_ns) { toast(t, f, mut v) }
+            if !t.is_expired(s.now_ns) { toast(t, !f.full && !(s.popover is .None), f, mut v) }
         }
     }
 }
@@ -127,8 +130,13 @@ fn tool(mut v: ui.View<glance.Msg>, key: str, label: str, icon: str, tone: glanc
 
 /// A rounded button with words.
 fn word_button(mut v: ui.View<glance.Msg>, key: str, label: str, tone: glance.theme.Tone, h: f32, move msg: glance.Msg) {
+    short_button(mut v, key, label, label, tone, h, move msg)
+}
+
+/// A word button that shows `words` and is `label` to VoiceOver.
+fn short_button(mut v: ui.View<glance.Msg>, key: str, label: str, words: str, tone: glance.theme.Tone, h: f32, move msg: glance.Msg) {
     control(mut v, key, label, .Hug, h, 12.0, glance.theme.control(tone, 9.0), move msg) { mut v =>
-        text(mut v, "label", label, glance.theme.font_digits(12.0, ui.FACE_MEDIUM), tone.ink())
+        text(mut v, "label", words, glance.theme.font_digits(12.0, ui.FACE_MEDIUM), tone.ink())
     }
 }
 
@@ -277,10 +285,15 @@ fn guide_stroke(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32) {
     c.line(a, b, ui.canvas.StrokeStyle { width: 1.0, ink: glance.theme.guide_line() })
 }
 
-fn guides(guide: glance.FramingGuide, f: Frame, mut v: ui.View<glance.Msg>) {
-    if guide is .Off { return }
-    let w = f.w
-    let h = f.h
+/// Guides over what a photo will hold, so never over the bars of `.Fit`.
+fn guides(s: glance.AppState, f: Frame, mut v: ui.View<glance.Msg>) {
+    let guide = s.guide
+    let area = s.aspect.photo_area(s.feed_w, s.feed_h, f.w, f.h)
+    if guide is .Off || !(area.w > 0.0) || !(area.h > 0.0) { return }
+    v.row("guides", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => guide_lines(guide, area.w, area.h, mut v) }
+}
+
+fn guide_lines(guide: glance.FramingGuide, w: f32, h: f32, mut v: ui.View<glance.Msg>) {
     let cx = w * 0.5
     v.canvas("guide", ui.Size { w, h }) { mut c, _t =>
         if guide is .Thirds {
@@ -314,29 +327,51 @@ fn flash(opacity: f32, mut v: ui.View<glance.Msg>) {
     v.decorative()
 }
 
+/// The countdown's ring, `edge` points wide, filling as the photo comes near, with the number inside.
+fn count_ring(cd: glance.Countdown, now_ns: u64, edge: f32, inset: f32, pt: f32, mut v: ui.View<glance.Msg>) {
+    let mid = edge * 0.5
+    let done = cd.progress(now_ns)
+    v.canvas("arc", ui.Size { w: edge, h: edge }) { mut c, _t =>
+        let centre = ui.canvas.Pt.new(mid, mid)
+        let start = 0.0 - motion.TAU * 0.25
+        c.arc(centre, mid - inset, start, start + motion.TAU, ui.canvas.StrokeStyle { width: 3.0, ink: glance.theme.white(0.14) })
+        if done > 0.001 {
+            c.arc(centre, mid - inset, start, start + motion.TAU * done, ui.canvas.StrokeStyle { width: 3.0, ink: glance.theme.white(0.95) })
+        }
+    }
+    v.decorative()
+    v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let numeral = v.style(ui.Style { text_trim: .Cap, ..glance.theme.label(glance.theme.font_digits(pt, ui.FACE_SEMIBOLD), glance.theme.text()) })
+        v.text("numeral", "${cd.seconds_left(now_ns)}", numeral)
+        v.describe_live_polite()
+    }
+}
+
+/// The countdown of a small window, as low and as flat as it can be read.
+fn count_pill(cd: glance.Countdown, now_ns: u64, mut v: ui.View<glance.Msg>) {
+    let pill = v.style(ui.Style { blocks_input: false, ..glance.theme.capsule(glance.theme.COUNT_PILL_H) })
+    let pad = ui.Insets { left: 7.0, right: 20.0 }
+    v.row("pill", ui.Box { style: pill, w: .Hug, h: .Fixed { pt: glance.theme.COUNT_PILL_H }, gap: 10.0, align: .Center, pad }) { mut v =>
+        let edge = glance.theme.COUNT_RING
+        v.stack("ring", ui.Box { w: .Fixed { pt: edge }, h: .Fixed { pt: edge } }) { mut v => count_ring(cd, now_ns, edge, 2.0, 20.0, mut v) }
+        text(mut v, "hint", "Esc to cancel", glance.theme.font_medium(12.5), glance.theme.text())
+    }
+}
+
 fn countdown(cd: glance.Countdown, now_ns: u64, f: Frame, mut v: ui.View<glance.Msg>) {
     let layer = v.style(glance.theme.pass_through())
-    // Low, just above the dock, so that people can see their face while they wait.
-    let pad = ui.Insets { bottom: f.above_dock() + 4.0 }
+    let small = f.w < DISC_MIN_W || f.h < DISC_MIN_H
+    // Low, just above the dock, so that people can see their face while they wait. In a small window
+    // every point counts: the chin is right above the pill.
+    let pad = ui.Insets { bottom: f.above_dock() + if small { -4.0 } else { 4.0 } }
     v.col("countdown", ui.Box { style: layer, w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .End, pad }) { mut v =>
+        if small {
+            count_pill(cd, now_ns, mut v)
+            return
+        }
         let disc = v.style(ui.Style { blocks_input: false, ..glance.theme.capsule(glance.theme.DISC) })
-        let mid = glance.theme.DISC * 0.5
         v.stack("disc", ui.Box { style: disc, w: .Fixed { pt: glance.theme.DISC }, h: .Fixed { pt: glance.theme.DISC } }) { mut v =>
-            let done = cd.progress(now_ns)
-            v.canvas("arc", ui.Size { w: glance.theme.DISC, h: glance.theme.DISC }) { mut c, _t =>
-                let centre = ui.canvas.Pt.new(mid, mid)
-                let start = 0.0 - motion.TAU * 0.25
-                c.arc(centre, mid - 9.0, start, start + motion.TAU, ui.canvas.StrokeStyle { width: 3.0, ink: glance.theme.white(0.14) })
-                if done > 0.001 {
-                    c.arc(centre, mid - 9.0, start, start + motion.TAU * done, ui.canvas.StrokeStyle { width: 3.0, ink: glance.theme.white(0.95) })
-                }
-            }
-            v.decorative()
-            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                let numeral = v.style(ui.Style { text_trim: .Cap, ..glance.theme.label(glance.theme.font_digits(52.0, ui.FACE_SEMIBOLD), glance.theme.text()) })
-                v.text("numeral", "${cd.seconds_left(now_ns)}", numeral)
-                v.describe_live_polite()
-            }
+            count_ring(cd, now_ns, glance.theme.DISC, 9.0, 52.0, mut v)
         }
         let hint = v.style(glance.theme.pill(24.0))
         v.row("hint", ui.Box { style: hint, w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
@@ -362,7 +397,7 @@ fn status_pill(mut v: ui.View<glance.Msg>, key: str, label: str, icon: str, word
 }
 
 fn camera_name(s: glance.AppState) -> str {
-    if s.active_device is .Some(i) && s.devices.get_view(i.to_u64()) is .Some(d) { return d.name.clone() }
+    if s.active_index() is .Some(i) { return s.devices[i].name.clone() }
     if !s.devices.is_empty() { return "Camera" }
     if s.status.is_live() { "Demo" } else { "No camera" }
 }
@@ -376,7 +411,6 @@ fn top_bar(s: glance.AppState, f: Frame, opacity: f32, mut v: ui.View<glance.Msg
             if !s.mirrored { status_pill(mut v, "true_view", "As Others See You", "", true, .Amber, .ToggleMirror) }
             if s.frozen { status_pill(mut v, "frozen", "Frozen", "snowflake", f.full, .Ice, .ToggleFreeze) }
             if s.pinned { status_pill(mut v, "pinned", "Pinned", "pin.fill", f.full, .Quiet, .TogglePin) }
-            if s.hidden_from_share { status_pill(mut v, "private", "Private", "eye.slash.fill", f.full, .Quiet, .ToggleHideFromShare) }
             if s.zoom > 1.01 { status_pill(mut v, "zoom", zoom_label(s.zoom), "", true, .Quiet, .SetZoom { zoom: glance.ZOOM_MIN }) }
         }
         let h = if f.full { glance.theme.TOOL } else { 32.0 }
@@ -401,14 +435,15 @@ fn top_bar(s: glance.AppState, f: Frame, opacity: f32, mut v: ui.View<glance.Msg
 
 // ---- Layer 3: the toast ----
 
-fn toast(t: glance.Toast, f: Frame, mut v: ui.View<glance.Msg>) {
+/// `beside` a popover in a small window it moves up, level with the window's buttons, to clear the card.
+fn toast(t: glance.Toast, beside: bool, f: Frame, mut v: ui.View<glance.Msg>) {
     let (icon, rgb) = match t.kind {
         .Info => ("info.circle.fill", glance.theme.ICE_RGB)
         .Success => ("checkmark.circle.fill", glance.theme.GREEN_RGB)
         .Failure => ("exclamationmark.triangle.fill", glance.theme.AMBER_RGB)
     }
     let layer = v.style(glance.theme.pass_through())
-    v.col("toast_layer", ui.Box { style: layer, w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { top: f.top + 44.0 } }) { mut v =>
+    v.col("toast_layer", ui.Box { style: layer, w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { top: if beside { 8.0 } else { f.top + 44.0 } } }) { mut v =>
         let pill = v.style(ui.Style {
             overlay: true, blocks_input: false, fade_enter: true
             bg: .Some(ui.Color.from_rgb(glance.theme.PANEL_RGB, 0.90))
@@ -467,6 +502,11 @@ fn last_photo(s: glance.AppState, mut v: ui.View<glance.Msg>) {
                 ..glance.theme.control(.Quiet, 11.0)
             })
             v.button_box("action", "Open last photo", .Fill, .Fill, target, .OpenPreview)
+        }
+    } else if s.last_photo.is_some() {
+        // The photo is saved even when its thumbnail could not be drawn.
+        control(mut v, "thumb", "Open last photo", .Fixed { pt: edge }, edge, 0.0, glance.theme.control(.Raised, 11.0), .OpenPreview) { mut v =>
+            symbol(mut v, "photo", 16.0, glance.theme.text())
         }
     } else {
         let empty = v.style(ui.Style { bg: .Some(glance.theme.white(0.03)), radius: 11.0, squircle: true, border_w: 1.0, border: .Some(glance.theme.white(0.08)) })
@@ -539,7 +579,6 @@ fn tools(s: glance.AppState, f: Frame, mut v: ui.View<glance.Msg>) {
     } else {
         tool(mut v, "guide", "Framing guide: ${s.guide.label()}", "grid", lit(!(s.guide is .Off)), .CycleGuide)
         tool(mut v, "pin", if s.pinned { "Unpin window" } else { "Keep window on top" }, if s.pinned { "pin.fill" } else { "pin" }, lit(s.pinned), .TogglePin)
-        tool(mut v, "private", if s.hidden_from_share { "Show in screen sharing" } else { "Hide from screen sharing" }, if s.hidden_from_share { "eye.slash.fill" } else { "eye" }, lit(s.hidden_from_share), .ToggleHideFromShare)
     }
     tool(mut v, "more", "Quick tools", "slider.horizontal.3", lit(s.popover is .Tools), .TogglePopover { popover: .Tools })
 }
@@ -604,6 +643,7 @@ fn stepper(draft: glance.TimerDraft, mut v: ui.View<glance.Msg>) {
         control(mut v, "more", "One second more", .Fixed { pt: h }, h, 0.0, glance.theme.control(.Raised, h * 0.5), .CustomTimerStep { delta: 1 }) { mut v =>
             symbol(mut v, "plus", 12.0, glance.theme.text())
         }
+        text(mut v, "range", "${glance.CUSTOM_TIMER_MIN_SECS}–${glance.CUSTOM_TIMER_MAX_SECS}s", glance.theme.font_digits(12.0, ui.FACE_REGULAR), glance.theme.text_muted())
         word_button(mut v, "set", "Set", .Primary, h, .CommitCustomTimer)
     }
 }
@@ -624,9 +664,11 @@ fn camera_row(mut v: ui.View<glance.Msg>, key: str, label: str, icon: str, move 
 }
 
 fn camera_rows(s: glance.AppState, mut v: ui.View<glance.Msg>) {
-    for i in 0..s.devices.len() {
-        let active = s.active_device is .Some(a) && a.to_u64() == i
-        camera_row(mut v, "camera_${i}", s.devices[i].name, if active { "checkmark" } else { "" }, .SelectCamera { index: i.to_u32() })
+    // Keyed by id, so that a press and its release always mean the same camera, even when the list
+    // changes in between.
+    for d in s.devices {
+        let active = s.active_device is .Some(id) && id == d.id
+        camera_row(mut v, "camera_${d.id}", d.name, if active { "checkmark" } else { "" }, .SelectCamera { id: d.id.clone() })
     }
 }
 
@@ -684,7 +726,6 @@ fn tools_popover(s: glance.AppState, f: Frame, mut v: ui.View<glance.Msg>) {
         if !f.full {
             option_row(mut v, "window", "Window") { mut v =>
                 chip(mut v, "Pinned", "On top", s.pinned, .TogglePin)
-                chip(mut v, "Private", "Private", s.hidden_from_share, .ToggleHideFromShare)
             }
         }
     }
@@ -725,7 +766,7 @@ fn taken_at(stamp: str) -> str {
     "$day ${MONTHS[month - 1]} ${stamp[0..4]}, ${stamp[11..13]}:${stamp[13..15]}"
 }
 
-fn preview(photo: glance.CapturedPhoto, thumb: Option<glance.Thumb>, f: Frame, mut v: ui.View<glance.Msg>) {
+fn preview(photo: glance.CapturedPhoto, thumb: Option<glance.Thumb>, confirm: bool, f: Frame, mut v: ui.View<glance.Msg>) {
     let width = std.num.min<f32>(f.w - 32.0, 600.0)
     let inner = width - 32.0
     let roomy = width >= 560.0
@@ -752,11 +793,12 @@ fn preview(photo: glance.CapturedPhoto, thumb: Option<glance.Thumb>, f: Frame, m
             text(mut v, "meta", shorten("${photo.width} × ${photo.height} · ${file_size(photo.size_bytes)} · ${taken_at(photo.timestamp_label)}", 62), glance.theme.font_digits(11.5, ui.FACE_REGULAR), glance.theme.text_muted())
         }
         v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            key_button(mut v, "copy", "Copy", "⌘C", roomy, .CopyPhoto)
-            word_button(mut v, "reveal", "Reveal in Finder", .Raised, 30.0, .RevealPhoto)
-            key_button(mut v, "save", "Save As…", "⌘S", roomy, .SavePhotoAs)
+            // At the other end from Done, and it asks before it does anything.
+            word_button(mut v, "delete", if confirm { "Confirm Delete" } else { "Delete" }, if confirm { .Crimson } else { .Danger }, 30.0, .DeletePhoto)
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-            word_button(mut v, "delete", "Delete", .Danger, 30.0, .DeletePhoto)
+            key_button(mut v, "copy", "Copy", "⌘C", roomy && !confirm, .CopyPhoto)
+            short_button(mut v, "reveal", "Reveal in Finder", if roomy { "Reveal in Finder" } else { "Reveal" }, .Raised, 30.0, .RevealPhoto)
+            key_button(mut v, "save", "Save As…", "⌘S", roomy && !confirm, .SavePhotoAs)
             word_button(mut v, "done", "Done", .Primary, 30.0, .ClosePreview)
         }
     }
@@ -770,11 +812,11 @@ fn key_button(mut v: ui.View<glance.Msg>, key: str, label: str, shortcut: str, s
     }
 }
 
-const SHORTCUTS: [(str, str); 16] = [
+const SHORTCUTS: [(str, str); 15] = [
     ("Space", "Take photo"), ("M", "Mirror / True View"), ("F", "Freeze"), ("T", "Timer"),
     ("0–4", "Timer presets"), ("L", "Ring light"), ("G", "Framing guide"), ("P", "Keep on top"),
-    ("H", "Hide from sharing"), ("A", "Fill / Fit"), ("+ −", "Zoom"), ("C", "Next camera"),
-    ("S", "Shutter sound"), ("⌘C", "Copy photo"), ("⌘S", "Save photo as"), ("Esc", "Cancel or close"),
+    ("A", "Fill / Fit"), ("+ −", "Zoom"), ("C", "Next camera"), ("S", "Shutter sound"),
+    ("⌘C", "Copy photo"), ("⌘S", "Save photo as"), ("Esc", "Cancel or close"),
 ]
 
 fn shortcuts(f: Frame, mut v: ui.View<glance.Msg>) {
@@ -791,7 +833,9 @@ fn shortcuts(f: Frame, mut v: ui.View<glance.Msg>) {
         v.row("columns", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }) { mut v =>
             for column in 0..2 {
                 v.col_ix(column, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
-                    for i in 0..8 { shortcut(SHORTCUTS[column * 8 + i], i, mut v) }
+                    for i in 0..8 {
+                        if column * 8 + i < SHORTCUTS.len() { shortcut(SHORTCUTS[column * 8 + i], i, mut v) }
+                    }
                 }
             }
         }
@@ -816,6 +860,8 @@ struct Notice {
     detail: str
     action: str
     msg: glance.Msg
+    /// Offers to look again, for when the way out is in System Settings.
+    retry: bool = false
 }
 
 fn notice(status: glance.CameraStatus) -> Option<Notice> {
@@ -824,12 +870,12 @@ fn notice(status: glance.CameraStatus) -> Option<Notice> {
         .PermissionDenied => .Some(Notice {
             icon: "video.slash.fill", title: "Camera access is off"
             detail: "Turn it on for Glance in System Settings, under Privacy & Security."
-            action: "Open Camera Settings", msg: .OpenPrivacySettings
+            action: "Open Camera Settings", msg: .OpenPrivacySettings, retry: true
         })
         .PermissionRestricted => .Some(Notice {
             icon: "lock.fill", title: "Camera access is restricted"
             detail: "A setting or profile on this Mac blocks the camera."
-            action: "Open Camera Settings", msg: .OpenPrivacySettings
+            action: "Open Camera Settings", msg: .OpenPrivacySettings, retry: true
         })
         .NoCamera => .Some(Notice {
             icon: "camera.fill", title: "No camera found"
@@ -861,8 +907,9 @@ fn status_card(status: glance.CameraStatus, f: Frame, mut v: ui.View<glance.Msg>
             v.describe_heading()
             let detail = v.style(ui.Style { text_align: .Some(.Center), ..glance.theme.label(glance.theme.font(12.5), glance.theme.text_muted()) })
             v.text_box("detail", n.detail, .Fill, .Hug, detail)
-            v.row("foot", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
-                word_button(mut v, "retry", n.action, .Primary, 32.0, n.msg.clone())
+            v.row("foot", ui.Box { w: .Hug, h: .Hug, gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                word_button(mut v, "action", n.action, .Primary, 32.0, n.msg.clone())
+                if n.retry { word_button(mut v, "retry", "Retry", .Raised, 32.0, .RetryCamera) }
             }
         }
     }
@@ -901,7 +948,6 @@ fn keys(s: glance.AppState, mut v: ui.View<glance.Msg>) {
     letter(mut v, 'f', .ToggleFreeze)
     letter(mut v, 't', .TogglePopover { popover: .Timer })
     letter(mut v, 'p', .TogglePin)
-    letter(mut v, 'h', .ToggleHideFromShare)
     letter(mut v, 'l', .CycleRingLight)
     letter(mut v, 'g', .CycleGuide)
     letter(mut v, 'a', .ToggleAspect)

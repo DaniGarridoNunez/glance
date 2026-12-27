@@ -13,6 +13,8 @@ pub enum CameraError {
     Invalid
     /// No frame has arrived yet. Not worth telling anyone about.
     NoFrame
+    /// The camera changed after the picture asked for was shown.
+    Stale
     NotAllowed
     NoDevice
     /// Glance runs outside its app bundle, where macOS does not let it ask for the camera.
@@ -34,6 +36,7 @@ pub fn CameraError.message(e: CameraError) -> str {
     match e {
         .Invalid => "The camera is not open."
         .NoFrame => "There is no picture yet."
+        .Stale => "The camera changed before the photo was taken."
         .NotAllowed => "Glance may not use the camera."
         .NoDevice => "No camera is connected."
         .NoUsageText => "Open Glance as an app to use the camera."
@@ -73,6 +76,8 @@ pub struct FrameInfo {
     pub width: u32
     pub height: u32
     pub generation: u64
+    /// Which run of which camera the picture came from; `capture_png` asks for it.
+    pub epoch: u64
 }
 
 /// An encoded photo.
@@ -117,11 +122,14 @@ pub service CameraHost {
     fn request_permission() fails { CameraError }
     fn open_privacy_settings() -> bool
 
-    /// The cached list. Its indices hold until `refresh_devices` or `CameraEvents.devices`.
+    /// The cached list, which `refresh_devices` and `CameraEvents.devices` change.
     fn list_devices() -> Vec<glance.CameraDevice>
-    fn active_device_index() -> Option<u32>
-    /// Switches without a restart if running. Unfreezes.
-    fn select_device(index: u32) fails { CameraError }
+    /// `.None` when the selected camera is not in the list.
+    fn active_device_id() -> Option<str>
+    /// Selects the camera whose `CameraDevice.id` is `id`, wherever it is in the list by now, or
+    /// fails with `.NoDevice`. Switches without a restart if running, and unfreezes. Another camera
+    /// drops the picture, and the status is `.Starting` until it delivers its own.
+    fn select_device_id(id: str) fails { CameraError }
     /// Looks for cameras again and returns how many there are.
     fn refresh_devices() -> u32
 
@@ -139,8 +147,10 @@ pub service CameraHost {
     /// `.Bgra8`. Reuse one buffer: it only allocates when the picture grows.
     fn copy_frame_bgra(mut pixels: Vec<u8>) -> FrameInfo fails { CameraError }
 
-    /// Encodes exactly what `copy_frame_bgra` gives.
-    fn capture_png() -> Photo fails { CameraError }
+    /// Encodes what `copy_frame_bgra` gives, cropped around its centre to `aspect` (width / height), or
+    /// whole when `aspect` is 0. `epoch` is the `FrameInfo.epoch` of the picture on screen: fails with
+    /// `.Stale` when the camera has changed since.
+    fn capture_png(epoch: u64, aspect: f32) -> Photo fails { CameraError }
     /// The last captured photo, scaled down to fit `max_edge`; the current picture before the first.
     fn copy_thumb_rgba(max_edge: u32) -> ThumbPixels fails { CameraError }
     /// Local time as `YYYY-MM-DD-HHMMSS`.
@@ -222,13 +232,13 @@ pub layer CameraHost.Live: CameraHost needs { CameraSys } {
         }
         devices
     }
-    fn active_device_index() -> Option<u32> {
-        let at = CameraSys.active_device_index(handle(cam))
-        if at < 0 { .None } else { .Some(at.to_u32()) }
+    fn active_device_id() -> Option<str> {
+        let id = active_id(handle(cam))
+        if id.is_empty() { .None } else { .Some(id) }
     }
-    fn select_device(index: u32) fails { CameraError } {
+    fn select_device_id(id: str) fails { CameraError } {
         let c = handle(cam)
-        check(c, CameraSys.select_device(c, index))?
+        check(c, CameraSys.select_device_by_id(c, std.bytes.of_str(id)))?
     }
     fn refresh_devices() -> u32 { CameraSys.refresh_devices(handle(cam)) }
 
@@ -250,23 +260,23 @@ pub layer CameraHost.Live: CameraHost needs { CameraSys } {
     }
     fn copy_frame_bgra(mut pixels: Vec<u8>) -> FrameInfo fails { CameraError } {
         let c = handle(cam)
-        let (w, h, generation): (u32, u32, u64) = (0, 0, 0)
-        let code = CameraSys.copy_frame_bgra(c, mut pixels.view_of_mut(), 0, mut w, mut h, mut generation)
+        let (w, h, generation, epoch): (u32, u32, u64, u64) = (0, 0, 0, 0)
+        let code = CameraSys.copy_frame_bgra(c, mut pixels.view_of_mut(), 0, mut w, mut h, mut generation, mut epoch)
         // Twice, because a camera switch can change the size again in between.
         for _ in 0..2 {
             if code != ERR_BUFFER_TOO_SMALL { break }
             pixels.resize_u8(rgba_len(w, h), 0)
-            code = CameraSys.copy_frame_bgra(c, mut pixels.view_of_mut(), 0, mut w, mut h, mut generation)
+            code = CameraSys.copy_frame_bgra(c, mut pixels.view_of_mut(), 0, mut w, mut h, mut generation, mut epoch)
         }
         check(c, code)?
         pixels.truncate(rgba_len(w, h))
-        FrameInfo { width: w, height: h, generation }
+        FrameInfo { width: w, height: h, generation, epoch }
     }
 
-    fn capture_png() -> Photo fails { CameraError } {
+    fn capture_png(epoch: u64, aspect: f32) -> Photo fails { CameraError } {
         let c = handle(cam)
         let (token, len, w, h): (u64, u64, u32, u32) = (0, 0, 0, 0)
-        let code = CameraSys.capture_png(c, mut token, mut len, mut w, mut h)
+        let code = CameraSys.capture_png(c, epoch, aspect, mut token, mut len, mut w, mut h)
         defer CameraSys.free_bytes(token)
         check(c, code)?
         let png = Vec.filled<u8>(len, 0)
@@ -317,6 +327,7 @@ priv fn check(cam: u64, code: i32) needs { CameraSys } fails { CameraError } {
     if code == OK { return }
     if code == ERR_INVALID { fail CameraError.Invalid }
     if code == ERR_NO_FRAME { fail CameraError.NoFrame }
+    if code == ERR_STALE { fail CameraError.Stale }
     if code == ERR_PERMISSION { fail CameraError.NotAllowed }
     if code == ERR_NO_DEVICE { fail CameraError.NoDevice }
     if code == ERR_NO_USAGE_TEXT { fail CameraError.NoUsageText }
@@ -360,6 +371,16 @@ priv fn device_id(cam: u64, index: u32) -> str needs { CameraSys } {
     text_of(out, len)
 }
 
+priv fn active_id(cam: u64) -> str needs { CameraSys } {
+    let out = Vec.filled<u8>(TEXT_CAP, 0)
+    let len = CameraSys.active_device_id(cam, mut out.view_of_mut())
+    if len > out.len() {
+        out.resize_u8(len, 0)
+        len = CameraSys.active_device_id(cam, mut out.view_of_mut())
+    }
+    text_of(out, len)
+}
+
 priv fn device_name(cam: u64, index: u32) -> str needs { CameraSys } {
     let out = Vec.filled<u8>(TEXT_CAP, 0)
     let len = CameraSys.device_name(cam, index, mut out.view_of_mut())
@@ -389,7 +410,8 @@ pub struct FakeCamera {
         glance.CameraDevice { id: "fake-0", name: "Fake Camera" }
         glance.CameraDevice { id: "fake-1", name: "Spare Camera" }
     ]
-    pub active: Option<u32> = .Some(0)
+    /// The id of the selected camera.
+    pub active: Option<str> = .Some("fake-0")
     pub mirrored: bool = true
     pub zoom: f32 = glance.ZOOM_MIN
     pub frozen: bool = false
@@ -398,6 +420,8 @@ pub struct FakeCamera {
     pub raw_h: u32 = 0
     pub shade: u8 = 0
     pub generation: u64 = 0
+    /// Grows when the camera changes. The picture is always from this epoch: a change drops it.
+    pub epoch: u64 = 1
     /// The last captured picture, in RGBA.
     pub photo: Option<image.Image> = .None
     /// Waiting for `drain_wake`.
@@ -413,6 +437,7 @@ priv fn FakeCamera.deliver(mut f: FakeCamera, w: u32, h: u32, shade: u8) {
     f.raw_w = w
     f.raw_h = h
     f.shade = shade
+    if f.session == SESSION_STARTING { f.become(SESSION_RUNNING) }
     f.touch()
 }
 
@@ -438,15 +463,24 @@ priv fn FakeCamera.dims(f: FakeCamera) -> (u32, u32) {
     (fake_side(f.raw_w, f.zoom), fake_side(f.raw_h, f.zoom))
 }
 
-/// The picture as RGBA: red grows from left to right in the raw frame and green from top to bottom.
-priv fn FakeCamera.picture(f: FakeCamera, out_w: u32, out_h: u32) -> Vec<u8> {
-    let (w, h) = f.dims()
-    let px = Vec.with_capacity<u8>(rgba_len(out_w, out_h))
-    for y in 0..out_h {
-        let sy = (f.raw_h - h) / 2 + y * h / out_h
-        for x in 0..out_w {
-            let from_left = x * w / out_w
-            let sx = (f.raw_w - w) / 2 + if f.mirrored { w - 1 - from_left } else { from_left }
+/// The largest size with the shape `aspect` inside `w` x `h`, to the nearest even side, as the bridge
+/// crops a photo.
+priv fn crop_to(w: u32, h: u32, aspect: f32) -> (u32, u32) {
+    if !(aspect > 0.0) { return (w, h) }
+    if w.to_f32() > h.to_f32() * aspect {
+        return (std.num.clamp<u32>((h.to_f32() * aspect / 2.0 + 0.5).to_u32() * 2, 2, w), h)
+    }
+    (w, std.num.clamp<u32>((w.to_f32() / aspect / 2.0 + 0.5).to_u32() * 2, 2, h))
+}
+
+/// The middle `w` x `h` of the picture as RGBA: red grows from left to right in the raw frame and
+/// green from top to bottom.
+priv fn FakeCamera.picture(f: FakeCamera, w: u32, h: u32) -> Vec<u8> {
+    let px = Vec.with_capacity<u8>(rgba_len(w, h))
+    for y in 0..h {
+        let sy = (f.raw_h - h) / 2 + y
+        for x in 0..w {
+            let sx = (f.raw_w - w) / 2 + if f.mirrored { w - 1 - x } else { x }
             px.push((sx * 255 / std.num.max<u32>(f.raw_w - 1, 1)).to_u8())
             px.push((sy * 255 / std.num.max<u32>(f.raw_h - 1, 1)).to_u8())
             px.push(f.shade)
@@ -490,22 +524,39 @@ priv fn FakeCamera.do_start(mut f: FakeCamera) fails { CameraError } {
     f.check_open()?
     if f.start_error is .Some(e) { fail e.clone() }
     if !f.demo && !(f.permission is .Authorized) { fail CameraError.NotAllowed }
-    if f.active.is_none() && f.devices.len() > 0 { f.active = .Some(0) }
-    if f.active.is_none() {
+    if !f.lists_active() && f.devices.len() > 0 { f.active = .Some(f.devices[0].id.clone()) }
+    if !f.lists_active() {
         f.become(SESSION_NO_CAMERA)
         fail CameraError.NoDevice
     }
     f.become(SESSION_RUNNING)
 }
 
-priv fn FakeCamera.do_select(mut f: FakeCamera, index: u32) fails { CameraError } {
-    f.calls.push("select_device $index")
-    f.check_open()?
-    if index.to_u64() >= f.devices.len() { fail CameraError.NoDevice }
+priv fn FakeCamera.lists(f: FakeCamera, id: str) -> bool {
+    for d in f.devices { if d.id == id { return true } }
+    false
+}
+
+priv fn FakeCamera.lists_active(f: FakeCamera) -> bool { f.active is .Some(id) && f.lists(id) }
+
+/// The picture on screen is from a camera that is no longer the one in use.
+priv fn FakeCamera.change_camera(mut f: FakeCamera) {
+    f.epoch = f.epoch + 1
     f.frozen = false
-    if f.active == .Some(index) { return }
-    f.active = .Some(index)
+    f.raw_w = 0
+    f.raw_h = 0
+}
+
+priv fn FakeCamera.do_select(mut f: FakeCamera, id: str) fails { CameraError } {
+    f.calls.push("select_device_id $id")
+    f.check_open()?
+    if !f.lists(id) { fail CameraError.NoDevice }
+    f.frozen = false
+    if f.active is .Some(now) && now == id { return }
+    f.active = .Some(id.clone())
+    f.change_camera()
     f.events.devices = true
+    if f.session == SESSION_RUNNING { f.become(SESSION_STARTING) }
 }
 
 priv fn FakeCamera.do_freeze(mut f: FakeCamera, on: bool) fails { CameraError } {
@@ -530,15 +581,17 @@ priv fn FakeCamera.do_copy(f: FakeCamera, mut pixels: Vec<u8>) -> FrameInfo fail
     if width == 0 { fail CameraError.NoFrame }
     pixels = f.picture(width, height)
     swap_red_blue(mut pixels)
-    FrameInfo { width, height, generation: f.generation }
+    FrameInfo { width, height, generation: f.generation, epoch: f.epoch }
 }
 
-priv fn FakeCamera.do_capture(mut f: FakeCamera) -> Photo fails { CameraError } {
+priv fn FakeCamera.do_capture(mut f: FakeCamera, epoch: u64, aspect: f32) -> Photo fails { CameraError } {
     f.calls.push("capture_png")
     f.check_open()?
     if f.capture_error is .Some(e) { fail e.clone() }
-    let (width, height) = f.dims()
-    if width == 0 { fail CameraError.NoFrame }
+    let (w, h) = f.dims()
+    if w == 0 { fail CameraError.NoFrame }
+    if epoch != f.epoch { fail CameraError.Stale }
+    let (width, height) = crop_to(w, h, aspect)
     let shot = image.Image { w: width, h: height, pixels: f.picture(width, height) }
     let png = try { image.png_encode(shot)? } catch {
         e => { fail CameraError.System { message: "The fake photo could not be encoded: $e" } }
@@ -621,8 +674,8 @@ pub layer CameraHost.Fake: CameraHost, CameraFake {
     }
 
     fn list_devices() -> Vec<glance.CameraDevice> { fake.with_mutex({ mut f => f.devices.clone() }) }
-    fn active_device_index() -> Option<u32> { fake.with_mutex({ mut f => f.active }) }
-    fn select_device(index: u32) fails { CameraError } { fake.with_mutex<FakeCamera, Result<(), CameraError>>({ mut f => try f.do_select(index) })? }
+    fn active_device_id() -> Option<str> { fake.with_mutex({ mut f => if f.lists_active() { f.active.clone() } else { .None } }) }
+    fn select_device_id(id: str) fails { CameraError } { fake.with_mutex<FakeCamera, Result<(), CameraError>>({ mut f => try f.do_select(id) })? }
     fn refresh_devices() -> u32 {
         fake.with_mutex({ mut f => { f.calls.push("refresh_devices"); f.devices.len().to_u32() } })
     }
@@ -645,7 +698,7 @@ pub layer CameraHost.Fake: CameraHost, CameraFake {
         info
     }
 
-    fn capture_png() -> Photo fails { CameraError } { fake.with_mutex<FakeCamera, Result<Photo, CameraError>>({ mut f => try f.do_capture() })? }
+    fn capture_png(epoch: u64, aspect: f32) -> Photo fails { CameraError } { fake.with_mutex<FakeCamera, Result<Photo, CameraError>>({ mut f => try f.do_capture(epoch, aspect) })? }
     fn copy_thumb_rgba(max_edge: u32) -> ThumbPixels fails { CameraError } {
         fake.with_mutex<FakeCamera, Result<ThumbPixels, CameraError>>({ mut f => try f.do_thumb(max_edge) })?
     }
