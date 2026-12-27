@@ -4,6 +4,8 @@ A minimalist camera and mirror for the Mac. Open it, check how you look, take a 
 app written in Blood, drawn with Metal, with a small Objective-C bridge to
 AVFoundation.
 
+![Glance mirror view](docs/screenshots/hero-mirror.png)
+
 ## Install
 
 Open `Glance.dmg`, drag Glance to Applications and open it. macOS asks for the camera the first time.
@@ -16,6 +18,12 @@ analytics. The picture is saved only when you take a photo, and the camera is of
 See [SECURITY.md](SECURITY.md).
 
 ## What it does
+
+| ![Photo gallery](docs/screenshots/gallery.png) | ![Countdown with ring light](docs/screenshots/countdown-ringlight.png) | ![Minimized dock in True View](docs/screenshots/minimized-trueview.png) |
+|:---:|:---:|:---:|
+| *Photo gallery with viewer & filmstrip* | *Timer countdown, warm ring light & meeting eye-line* | *Minimized dock (`D`) & True View ("As Others See You")* |
+
+The screenshots show the app's real interface, with a sample picture in place of the camera.
 
 ### Camera and mirror
 
