@@ -68,7 +68,7 @@ pub fn draw(s: glance.AppState, mut v: ui.View<glance.Msg>) {
     // `vp`, not `width`: the window lays itself out live during a resize, and every `.Tick` redraws.
     let f = Frame.of(v.vp())
     // Frost blurs only the picture, so the HUD steps aside for a sheet instead of showing through it.
-    let sheet_open = s.shortcuts_open || (s.preview_open && s.last_photo.is_some())
+    let sheet_open = s.shortcuts_open || (s.gallery_open && s.last_photo.is_some())
     let hud = v.spring("hud", if s.hud_visible() && !sheet_open { 1.0 } else { 0.0 }, motion.SWIFT)
     keys(s, mut v)
     let said: Option<PlacedToast> = if s.toast is .Some(t) && !t.is_expired(s.now_ns) { .Some(place_toast(t, s, sheet_open, f, mut v)) } else { .None }
@@ -87,7 +87,7 @@ pub fn draw(s: glance.AppState, mut v: ui.View<glance.Msg>) {
         // One card at a time, in the order Escape closes them.
         if s.shortcuts_open {
             shortcuts(f, mut v)
-        } else if s.preview_open && s.last_photo is .Some(photo) {
+        } else if s.gallery_open && s.last_photo is .Some(photo) {
             preview(photo, s.thumb, s.confirm_delete, f, mut v)
         } else {
             match s.popover {
@@ -559,11 +559,11 @@ fn last_photo(s: glance.AppState, mut v: ui.View<glance.Msg>) {
                 border_w: 1.5, border: .Some(glance.theme.white(0.55))
                 ..glance.theme.control(.Quiet, 11.0)
             })
-            v.button_box("action", "Open last photo", .Fill, .Fill, target, .OpenPreview)
+            v.button_box("action", "Open last photo", .Fill, .Fill, target, .OpenGallery)
         }
     } else if s.last_photo.is_some() {
         // The photo is saved even when its thumbnail could not be drawn.
-        control(mut v, "thumb", "Open last photo", .Fixed { pt: edge }, edge, 0.0, glance.theme.control(.Raised, 11.0), .OpenPreview) { mut v =>
+        control(mut v, "thumb", "Open last photo", .Fixed { pt: edge }, edge, 0.0, glance.theme.control(.Raised, 11.0), .OpenGallery) { mut v =>
             symbol(mut v, "photo", 16.0, glance.theme.text())
         }
     } else {
@@ -835,7 +835,7 @@ fn preview(photo: glance.CapturedPhoto, thumb: Option<glance.Thumb>, confirm: bo
     let width = std.num.min<f32>(f.w - 32.0, 600.0)
     let inner = width - 32.0
     let roomy = width >= 560.0
-    sheet(mut v, width, .ClosePreview) { mut v =>
+    sheet(mut v, width, .CloseGallery) { mut v =>
         preview_keys(mut v)
         // The card's text, buttons, gaps and margins take 152 points of height.
         let box_h = std.num.min<f32>(f.h - 152.0, 420.0)
@@ -864,7 +864,7 @@ fn preview(photo: glance.CapturedPhoto, thumb: Option<glance.Thumb>, confirm: bo
             key_button(mut v, "copy", "Copy", "⌘C", roomy && !confirm, .CopyPhoto)
             short_button(mut v, "reveal", "Reveal in Finder", if roomy { "Reveal in Finder" } else { "Reveal" }, .Raised, 30.0, .RevealPhoto)
             key_button(mut v, "save", "Save As…", "⌘S", roomy && !confirm, .SavePhotoAs)
-            word_button(mut v, "done", "Done", .Primary, 30.0, .ClosePreview)
+            word_button(mut v, "done", "Done", .Primary, 30.0, .CloseGallery)
         }
     }
 }
@@ -1053,8 +1053,8 @@ fn sheet_keys(mut v: ui.View<glance.Msg>) {
 /// In the preview, Space and Return mean Done, so a second press goes back to the camera.
 fn preview_keys(mut v: ui.View<glance.Msg>) {
     sheet_keys(mut v)
-    v.key(.Space, PLAIN, .ClosePreview)
-    v.key(.Enter, PLAIN, .ClosePreview)
+    v.key(.Space, PLAIN, .CloseGallery)
+    v.key(.Enter, PLAIN, .CloseGallery)
     v.key(.Char { ch: 'c' }, COMMAND, .CopyPhoto)
     v.key(.Char { ch: 's' }, COMMAND, .SavePhotoAs)
 }

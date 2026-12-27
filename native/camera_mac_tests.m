@@ -565,6 +565,268 @@ static void test_publishing_never_replaces_a_file(void) {
     CHECK([NSFileManager.defaultManager removeItemAtPath:dir error:NULL]);
 }
 
+// ---- Gallery ----
+
+static NSString *new_folder(void) {
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL]);
+    return dir;
+}
+
+static void remove_folder(NSString *dir) { CHECK([NSFileManager.defaultManager removeItemAtPath:dir error:NULL]); }
+
+// The colours of the stored picture's quarters: top left, top right, bottom left, bottom right.
+static const uint8_t kQuarters[4][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 255 } };
+
+// Writes a `w` x `h` picture of four quarters, the last `alpha` opaque. An `orientation` of 0 is left out.
+static void write_picture(NSString *path, UTType *type, uint32_t w, uint32_t h, uint32_t orientation, uint8_t alpha) {
+    NSMutableData *px = [NSMutableData dataWithLength:(size_t)w * h * 4];
+    uint8_t *at = px.mutableBytes;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++, at += 4) {
+            const int quarter = (y >= h / 2) * 2 + (x >= w / 2);
+            memcpy(at, kQuarters[quarter], 3);
+            at[3] = quarter == 3 ? alpha : 255;
+        }
+    }
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)px);
+    CGBitmapInfo layout = (CGBitmapInfo)(uint32_t)(alpha == 255 ? kCGImageAlphaNoneSkipLast : kCGImageAlphaLast);
+    CGImageRef image = CGImageCreate(w, h, 8, 32, (size_t)w * 4, srgb, layout, provider, NULL, false, kCGRenderingIntentDefault);
+    NSMutableDictionary *about = [@{ (__bridge id)kCGImageDestinationLossyCompressionQuality : @1 } mutableCopy];
+    if (orientation) about[(__bridge id)kCGImagePropertyOrientation] = @(orientation);
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path],
+                                                                 (__bridge CFStringRef)type.identifier, 1, NULL);
+    CHECK(dest && image);
+    CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)about);
+    CHECK(CGImageDestinationFinalize(dest));
+    CFRelease(dest);
+    CGImageRelease(image);
+    CGDataProviderRelease(provider);
+    CGColorSpaceRelease(srgb);
+}
+
+static void set_changed(NSString *path, time_t seconds, long nanoseconds) {
+    struct timespec times[2] = { { seconds, nanoseconds }, { seconds, nanoseconds } };
+    CHECK(utimensat(AT_FDCWD, path.UTF8String, times, 0) == 0);
+}
+
+static NSData *scan(NSString *dir, uint32_t max_items) {
+    NSData *path = [dir dataUsingEncoding:NSUTF8StringEncoding];
+    size_t len = glance_cam_scan_folder(path.bytes, path.length, max_items, NULL, 0);
+    NSMutableData *out = [NSMutableData dataWithLength:len];
+    if (len == 0) return out;
+    // A short buffer is left alone.
+    uint8_t *bytes = out.mutableBytes;
+    bytes[0] = 77;
+    CHECK(glance_cam_scan_folder(path.bytes, path.length, max_items, bytes, len - 1) == len && bytes[0] == 77);
+    CHECK(glance_cam_scan_folder(path.bytes, path.length, max_items, bytes, len) == len);
+    return out;
+}
+
+// Each picture as "name WxH", checking what else is said about it.
+static NSArray<NSString *> *scanned(NSString *dir, uint32_t max_items) {
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    NSData *packed = scan(dir, max_items);
+    if (packed.length == 0) return found;
+    size_t at = 0;
+    const uint32_t count = read_le(packed, &at);
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t size = read_le(packed, &at);
+        size |= (uint64_t)read_le(packed, &at) << 32;
+        const uint32_t w = read_le(packed, &at), h = read_le(packed, &at);
+        NSString *path = read_text(packed, &at), *name = read_text(packed, &at), *stamp = read_text(packed, &at);
+        CHECK([path isEqualToString:[[dir stringByAppendingString:@"/"] stringByAppendingString:name]]);
+        NSDictionary *about = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL];
+        CHECK(about.fileSize == size && size > 0);
+        NSDateFormatter *format = [[NSDateFormatter alloc] init];
+        format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        format.dateFormat = @"yyyy-MM-dd-HHmmss";
+        CHECK([stamp isEqualToString:[format stringFromDate:about.fileModificationDate]]);
+        [found addObject:[NSString stringWithFormat:@"%@ %ux%u", name, w, h]];
+    }
+    CHECK(at == packed.length);
+    return found;
+}
+
+static void test_a_folder_is_listed_newest_first(void) {
+    NSString *dir = new_folder();
+    NSString *(^in)(NSString *) = ^(NSString *name) { return [dir stringByAppendingPathComponent:name]; };
+    write_picture(in(@"old.png"), UTTypePNG, 40, 20, 0, 255);
+    write_picture(in(@"new é.JPG"), UTTypeJPEG, 64, 48, 0, 255);
+    write_picture(in(@"turned.jpeg"), UTTypeJPEG, 40, 20, 6, 255);
+    write_picture(in(@"same-a.png"), UTTypePNG, 8, 8, 0, 255);
+    write_picture(in(@"same-b.png"), UTTypePNG, 8, 8, 0, 255);
+    write_picture(in(@"flipped.jpg"), UTTypeJPEG, 40, 20, 3, 255);
+    set_changed(in(@"old.png"), 1700000000, 0);
+    set_changed(in(@"flipped.jpg"), 1700000100, 0);
+    set_changed(in(@"same-a.png"), 1700000200, 0);
+    set_changed(in(@"same-b.png"), 1700000200, 0);
+    set_changed(in(@"turned.jpeg"), 1700000300, 5);
+    set_changed(in(@"new é.JPG"), 1700000300, 6);
+
+    // None of these is a picture to show, and all are newer.
+    write_picture(in(@".Glance-tmp-1-2-3"), UTTypePNG, 8, 8, 0, 255);
+    write_picture(in(@".hidden.png"), UTTypePNG, 8, 8, 0, 255);
+    write_picture(in(@"picture.gif"), UTTypePNG, 8, 8, 0, 255);
+    write_picture(in(@"flagged.png"), UTTypePNG, 8, 8, 0, 255);
+    CHECK(chflags(in(@"flagged.png").UTF8String, UF_HIDDEN) == 0);
+    CHECK([@"no" writeToFile:in(@"broken.png") atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    CHECK([NSData.data writeToFile:in(@"empty.heic") atomically:NO]);
+    CHECK(symlink(in(@"old.png").UTF8String, in(@"link.png").UTF8String) == 0);
+    CHECK(mkfifo(in(@"pipe.png").UTF8String, 0600) == 0);
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:in(@"folder.png") withIntermediateDirectories:NO attributes:nil error:NULL]);
+    write_picture(in(@"folder.png/inside.png"), UTTypePNG, 8, 8, 0, 255);
+
+    NSArray<NSString *> *all = @[ @"new é.JPG 64x48", @"turned.jpeg 20x40", @"same-b.png 8x8", @"same-a.png 8x8", @"flipped.jpg 40x20", @"old.png 40x20" ];
+    // The same name can come back spelled with other code points.
+    NSString *(^joined)(NSArray<NSString *> *) = ^(NSArray<NSString *> *names) {
+        return [names componentsJoinedByString:@"|"].precomposedStringWithCanonicalMapping;
+    };
+    CHECK([joined(scanned(dir, 100)) isEqualToString:joined(all)]);
+    CHECK([joined(scanned(dir, UINT32_MAX)) isEqualToString:joined(all)]);
+    CHECK([joined(scanned(dir, 2)) isEqualToString:joined([all subarrayWithRange:NSMakeRange(0, 2)])]);
+    CHECK([joined(scanned(dir, 0)) isEqualToString:joined([all subarrayWithRange:NSMakeRange(0, 1)])]);
+    // Slashes at the end change nothing.
+    CHECK([scan([dir stringByAppendingString:@"//"], 100) isEqualToData:scan(dir, 100)]);
+    remove_folder(dir);
+}
+
+static void test_a_folder_without_pictures_lists_nothing(void) {
+    NSString *dir = new_folder();
+    CHECK(scan(dir, 10).length == 0);
+    CHECK(scan([dir stringByAppendingPathComponent:@"none"], 10).length == 0);
+    CHECK(scan(@"", 10).length == 0);
+    CHECK(glance_cam_scan_folder(NULL, 0, 10, NULL, 0) == 0);
+    CHECK(glance_cam_scan_folder((const uint8_t *)"\xff\xfe", 2, 10, NULL, 0) == 0);
+    CHECK(glance_cam_scan_folder((const uint8_t *)"/tmp\0x", 6, 10, NULL, 0) == 0);
+    remove_folder(dir);
+}
+
+static int32_t load_rgba(NSString *path, uint32_t edge, NSMutableData *px, uint32_t *w, uint32_t *h) {
+    NSData *name = [path dataUsingEncoding:NSUTF8StringEncoding];
+    return glance_cam_load_image_rgba(name.bytes, name.length, edge, px.mutableBytes, px.length, w, h);
+}
+
+// Whether two pictures of the same size differ by no more than `slack` anywhere.
+static bool is_close(NSData *a, NSData *b, int slack) {
+    if (a.length != b.length) return false;
+    const uint8_t *left = a.bytes, *right = b.bytes;
+    for (size_t i = 0; i < a.length; i++) {
+        if (abs(left[i] - right[i]) > slack) return false;
+    }
+    return true;
+}
+
+static bool has_pixel(NSData *px, uint32_t w, uint32_t x, uint32_t y, const uint8_t rgb[3], uint8_t alpha, int slack) {
+    const uint8_t *at = (const uint8_t *)px.bytes + ((size_t)y * w + x) * 4;
+    for (int i = 0; i < 3; i++) {
+        if (abs(at[i] - rgb[i]) > slack) return false;
+    }
+    return abs(at[3] - alpha) <= slack;
+}
+
+static void test_a_picture_file_is_scaled_to_fit_and_never_up(void) {
+    NSString *dir = new_folder(), *path = [dir stringByAppendingPathComponent:@"p.png"];
+    write_picture(path, UTTypePNG, 400, 200, 0, 255);
+    const struct { uint32_t edge, w, h; } cases[] = {
+        { 100, 100, 50 }, { 0, 16, 8 }, { 399, 399, 200 }, { 400, 400, 200 }, { UINT32_MAX, 400, 200 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        const uint32_t cw = cases[i].w, ch = cases[i].h;
+        uint32_t w = 7, h = 7;
+        CHECK(load_rgba(path, cases[i].edge, nil, &w, &h) == GLANCE_CAM_ERR_BUFFER_TOO_SMALL && w == cw && h == ch);
+        NSMutableData *px = [NSMutableData dataWithLength:(size_t)cw * ch * 4 - 1];
+        memset(px.mutableBytes, 77, px.length);
+        CHECK(load_rgba(path, cases[i].edge, px, &w, &h) == GLANCE_CAM_ERR_BUFFER_TOO_SMALL && w == cw && h == ch);
+        CHECK(((const uint8_t *)px.bytes)[0] == 77);
+        // One byte more than needed, which stays as it was.
+        px.length += 2;
+        ((uint8_t *)px.mutableBytes)[px.length - 1] = 77;
+        CHECK(load_rgba(path, cases[i].edge, px, &w, &h) == GLANCE_CAM_OK && w == cw && h == ch);
+        CHECK(((const uint8_t *)px.bytes)[px.length - 1] == 77);
+        CHECK(has_pixel(px, w, 0, 0, kQuarters[0], 255, 2) && has_pixel(px, w, w - 1, 0, kQuarters[1], 255, 2));
+        CHECK(has_pixel(px, w, 0, h - 1, kQuarters[2], 255, 2) && has_pixel(px, w, w - 1, h - 1, kQuarters[3], 255, 2));
+    }
+    remove_folder(dir);
+}
+
+static void test_a_transparent_picture_keeps_its_colours(void) {
+    NSString *dir = new_folder(), *path = [dir stringByAppendingPathComponent:@"p.png"];
+    write_picture(path, UTTypePNG, 32, 32, 0, 128);
+    NSMutableData *px = [NSMutableData dataWithLength:32 * 32 * 4];
+    uint32_t w, h;
+    CHECK(load_rgba(path, 32, px, &w, &h) == GLANCE_CAM_OK);
+    // White at half opacity, not grey.
+    CHECK(has_pixel(px, 32, 31, 31, kQuarters[3], 128, 2) && has_pixel(px, 32, 0, 0, kQuarters[0], 255, 2));
+    remove_folder(dir);
+}
+
+static void test_files_that_are_not_pictures_are_refused(void) {
+    NSString *dir = new_folder(), *text = [dir stringByAppendingPathComponent:@"t.png"], *pipe = [dir stringByAppendingPathComponent:@"f.png"];
+    CHECK([@"no" writeToFile:text atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    CHECK(mkfifo(pipe.UTF8String, 0600) == 0);
+    NSMutableData *px = [NSMutableData dataWithLength:64 * 64 * 4];
+    NSDictionary<NSString *, NSNumber *> *cases = @{
+        @"" : @GLANCE_CAM_ERR_INVALID, @"a\0b" : @GLANCE_CAM_ERR_INVALID, dir : @GLANCE_CAM_ERR_FAILED, text : @GLANCE_CAM_ERR_FAILED,
+        pipe : @GLANCE_CAM_ERR_FAILED, [dir stringByAppendingPathComponent:@"none.png"] : @GLANCE_CAM_ERR_FAILED,
+    };
+    for (NSString *path in cases) {
+        uint32_t w = 7, h = 7;
+        CHECK(load_rgba(path, 64, px, &w, &h) == cases[path].intValue && w == 0 && h == 0);
+        uint64_t token = 7, len = 7;
+        NSData *name = [path dataUsingEncoding:NSUTF8StringEncoding];
+        CHECK(glance_cam_load_image_png(name.bytes, name.length, &token, &len) == cases[path].intValue && token == 0 && len == 0);
+    }
+    uint64_t len = 7;
+    CHECK(glance_cam_load_image_png((const uint8_t *)"/x", 2, NULL, &len) == GLANCE_CAM_ERR_INVALID && len == 0);
+    remove_folder(dir);
+}
+
+// Encodes the file at `path` as a PNG through the bridge.
+static NSData *load_png(NSString *path) {
+    NSData *name = [path dataUsingEncoding:NSUTF8StringEncoding];
+    uint64_t token = 0, len = 0;
+    CHECK(glance_cam_load_image_png(name.bytes, name.length, &token, &len) == GLANCE_CAM_OK && token != 0 && len > 8);
+    NSMutableData *png = [NSMutableData dataWithLength:len];
+    CHECK(glance_cam_copy_bytes(token, png.mutableBytes, len - 1) == 0);
+    CHECK(glance_cam_copy_bytes(token, png.mutableBytes, len) == len);
+    glance_cam_free_bytes(token);
+    CHECK(glance_cam_copy_bytes(token, png.mutableBytes, len) == 0);
+    glance_cam_free_bytes(token);
+    CHECK(len > 8 && memcmp(png.bytes, "\x89PNG\r\n\x1a\n", 8) == 0);
+    return png;
+}
+
+static void test_a_picture_file_becomes_an_upright_png(void) {
+    NSString *dir = new_folder(), *path = [dir stringByAppendingPathComponent:@"p"], *copy = [dir stringByAppendingPathComponent:@"copy.png"];
+    // Which stored quarter each orientation shows at the top left, top right, bottom left and bottom right.
+    const int shown[8][4] = { { 0, 1, 2, 3 }, { 1, 0, 3, 2 }, { 3, 2, 1, 0 }, { 2, 3, 0, 1 },
+                              { 0, 2, 1, 3 }, { 2, 0, 3, 1 }, { 3, 1, 2, 0 }, { 1, 3, 0, 2 } };
+    for (UTType *type in @[ UTTypeJPEG, UTTypePNG ]) {
+        for (uint32_t orientation = 1; orientation <= 8; orientation++) {
+            write_picture(path, type, 64, 32, orientation, 255);
+            CHECK([load_png(path) writeToFile:copy atomically:NO]);
+            const uint32_t want_w = orientation >= 5 ? 32 : 64, want_h = orientation >= 5 ? 64 : 32;
+            NSMutableData *first = [NSMutableData dataWithLength:64 * 32 * 4], *second = [first mutableCopy];
+            uint32_t w, h;
+            CHECK(load_rgba(path, 64, first, &w, &h) == GLANCE_CAM_OK && w == want_w && h == want_h);
+            // The copy says nothing about an orientation: it is already upright.
+            CHECK(load_rgba(copy, 64, second, &w, &h) == GLANCE_CAM_OK && w == want_w && h == want_h);
+            CHECK(is_close(first, second, 2));
+            for (uint32_t i = 0; i < 4; i++) {
+                CHECK(has_pixel(second, w, i % 2 ? w - 1 : 0, i / 2 ? h - 1 : 0, kQuarters[shown[orientation - 1][i]], 255, 6));
+            }
+        }
+    }
+    write_picture(path, UTTypePNG, 64, 32, 0, 128);
+    CHECK([load_png(path) writeToFile:copy atomically:NO]);
+    NSMutableData *px = [NSMutableData dataWithLength:64 * 32 * 4];
+    uint32_t w, h;
+    CHECK(load_rgba(copy, 64, px, &w, &h) == GLANCE_CAM_OK && has_pixel(px, w, w - 1, h - 1, kQuarters[3], 128, 2));
+    remove_folder(dir);
+}
+
 int main(void) {
     void (*const tests[])(void) = {
         test_a_throwing_configuration_is_committed,
@@ -586,6 +848,12 @@ int main(void) {
         test_ids_names_and_the_active_camera_come_from_one_list,
         test_coming_back_from_settings_reports_a_new_answer,
         test_publishing_never_replaces_a_file,
+        test_a_folder_is_listed_newest_first,
+        test_a_folder_without_pictures_lists_nothing,
+        test_a_picture_file_is_scaled_to_fit_and_never_up,
+        test_a_transparent_picture_keeps_its_colours,
+        test_files_that_are_not_pictures_are_refused,
+        test_a_picture_file_becomes_an_upright_png,
     };
     const size_t count = sizeof tests / sizeof *tests;
     for (size_t i = 0; i < count; i++) {

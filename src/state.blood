@@ -12,6 +12,9 @@
 /// `draw` agree on the time.
 namespace glance
 
+/// The same as in `package.blood` and `assets/Info.plist`.
+pub const APP_VERSION: str = "0.2.0"
+
 pub const NS_PER_SEC: u64 = 1_000_000_000
 pub const NS_PER_MS: u64 = 1_000_000
 
@@ -40,8 +43,14 @@ pub const CUSTOM_TIMER_MIN_SECS: u32 = 1
 pub const CUSTOM_TIMER_MAX_SECS: u32 = 60
 pub const CUSTOM_TIMER_DEFAULT_SECS: u32 = 15
 
-/// The longer side, in pixels, of the photo texture shown in the preview sheet and thumbnail.
+/// The longer side, in pixels, of the photo texture shown in the gallery's viewer and the dock.
 pub const PREVIEW_EDGE_PX: u32 = 1024
+/// The longer side, in pixels, of a texture in the gallery's grid.
+pub const GALLERY_THUMB_EDGE_PX: u32 = 192
+/// The newest photos of the folder that the gallery lists.
+pub const MAX_GALLERY_ITEMS: u32 = 256
+/// The grid textures kept at a time.
+pub const MAX_GALLERY_CACHE: u64 = 48
 
 // ---- Timer ----
 
@@ -233,13 +242,24 @@ pub struct CapturedPhoto {
     pub timestamp_label: str
 }
 
-/// The last photo's texture. `glance.live` owns it: it calls `Window.release_image` before replacing
-/// or dropping it. Draw it with `ui.ImageId { raw: image }`.
+/// A photo's texture. `glance.live` owns it: it calls `Window.release_image` before replacing or
+/// dropping it. Draw it with `ui.ImageId { raw: image }`.
 @derive(Copy, Eq, Show)
 pub struct Thumb {
     pub image: u32
     pub width: u32
     pub height: u32
+}
+
+/// How the gallery shows its photos: one at a time, or all of them small.
+@derive(Copy, Eq, Show)
+pub enum GalleryViewMode { Viewer, Grid }
+
+/// The small texture of the gallery photo at `path`.
+@derive(Eq, Show)
+pub struct GalleryThumb {
+    pub path: str
+    pub thumb: Thumb
 }
 
 // ---- Interface state ----
@@ -298,14 +318,37 @@ pub struct AppState {
     pub capturing: bool = false
     pub flash_started_ns: Option<u64> = .None
 
+    // Where photos go, as last reported by `.SaveDirLoaded`.
+    /// Empty until then, or when there is no folder to save in.
+    pub save_dir: str = ""
+    pub default_save_dir: str = ""
+    /// Someone chose `save_dir`; it is not just the default.
+    pub custom_save_dir: bool = false
+    /// `save_dir` for display, with `~` for the home folder.
+    pub save_dir_display: str = "~/Pictures/Glance"
+
     // The last photo.
     pub last_photo: Option<CapturedPhoto> = .None
+    /// Its texture, in the dock.
     pub thumb: Option<Thumb> = .None
-    pub preview_open: bool = false
+
+    // The gallery, which lists the photos in `save_dir`.
+    /// Newest first, at most `MAX_GALLERY_ITEMS`.
+    pub gallery: Vec<CapturedPhoto> = []
+    pub gallery_open: bool = false
+    pub gallery_mode: GalleryViewMode = .Viewer
+    /// The selected photo's place in `gallery`.
+    pub gallery_index: u64 = 0
+    /// The selected photo's texture, in the viewer.
+    pub gallery_preview: Option<Thumb> = .None
+    /// At most `MAX_GALLERY_CACHE`, for the photos around the selected one.
+    pub gallery_thumbs: Vec<GalleryThumb> = []
     /// Delete was pressed once; the next press deletes.
     pub confirm_delete: bool = false
 
     // Interface.
+    /// The dock shows only what taking a photo needs.
+    pub dock_minimized: bool = false
     pub popover: Popover = .None
     pub shortcuts_open: bool = false
     pub toast: Option<Toast> = .None
@@ -324,6 +367,19 @@ pub fn AppState.active_index(s: AppState) -> Option<u64> {
     .None
 }
 
+/// The photo that Copy, Reveal, Save As and Delete are about: the selected one while the gallery is open,
+/// otherwise the last one taken, which also stands in for a gallery that has not been listed yet.
+pub fn AppState.selected_photo(s: AppState) -> Option<CapturedPhoto> {
+    if s.gallery_open && s.gallery_index < s.gallery.len() { return .Some(s.gallery[s.gallery_index].clone()) }
+    s.last_photo.clone()
+}
+
+/// The small texture of the photo at `path`, if it is loaded.
+pub fn AppState.gallery_thumb(s: AppState, path: str) -> Option<Thumb> {
+    for t in s.gallery_thumbs { if t.path == path { return .Some(t.thumb) } }
+    .None
+}
+
 /// The flash overlay's opacity: 1 at the shutter, easing out to 0 after `FLASH_NS`.
 pub fn AppState.flash_opacity(s: AppState) -> f32 {
     let .Some(started) = s.flash_started_ns else { return 0.0 }
@@ -335,7 +391,7 @@ pub fn AppState.flash_opacity(s: AppState) -> f32 {
 
 /// Whether something on screen needs the HUD to stay up.
 pub fn AppState.holds_hud(s: AppState) -> bool {
-    !(s.popover is .None) || s.countdown.is_some() || s.frozen || s.preview_open || s.shortcuts_open || !s.status.is_live()
+    !(s.popover is .None) || s.countdown.is_some() || s.frozen || s.gallery_open || s.shortcuts_open || !s.status.is_live()
 }
 
 pub fn AppState.hud_visible(s: AppState) -> bool {
@@ -344,7 +400,7 @@ pub fn AppState.hud_visible(s: AppState) -> bool {
 
 /// Whether the shutter can start a photo or a countdown now. A frozen picture can be saved.
 pub fn AppState.can_shoot(s: AppState) -> bool {
-    s.status.is_live() && !s.capturing && s.countdown.is_none() && s.feed_w > 0 && !s.preview_open
+    s.status.is_live() && !s.capturing && s.countdown.is_none() && s.feed_w > 0 && !s.gallery_open
 }
 
 /// Whether the picture changes with time alone, so `glance.live` must redraw every frame.
@@ -409,19 +465,34 @@ pub enum Msg {
     OpenPrivacySettings
 
     // Interface.
+    /// D
+    ToggleDockMinimized
     /// Opens a popover, or closes it if it is already open.
     TogglePopover { popover: Popover }
     ClosePopover
     /// ?
     ToggleShortcuts
     /// Escape. Ends one thing: countdown, custom timer edit, popover, shortcuts, the question about
-    /// deleting, preview, then freeze.
+    /// deleting, gallery, then freeze.
     Escape
 
-    // The last photo.
-    OpenPreview
+    // The gallery.
+    OpenGallery
     /// Done.
-    ClosePreview
+    CloseGallery
+    SetGalleryMode { mode: GalleryViewMode }
+    /// By its place in `AppState.gallery`.
+    SelectGalleryPhoto { index: u64 }
+    GalleryPrev
+    GalleryNext
+
+    // Where photos go.
+    ChooseSaveFolder
+    /// Back to the default folder.
+    ResetSaveFolder
+    RevealSaveFolder
+
+    // The photo in `AppState.selected_photo`.
     CopyPhoto
     RevealPhoto
     SavePhotoAs
@@ -435,11 +506,18 @@ pub enum Msg {
     /// New pixels, from camera epoch `epoch`, are in `FEED_SLOT`. Another epoch than before means that the
     /// camera was away, even if nothing else said so: it ends a countdown, a waiting photo and a freeze.
     FeedUploaded { width: u32, height: u32, epoch: u64 }
-    /// The photo is on disk. The live picture stays; the thumbnail opens the preview.
+    /// The photo is on disk. The live picture stays; the thumbnail opens the gallery.
     PhotoSaved { photo: CapturedPhoto, thumb: Option<Thumb> }
     PhotoFailed { message: str }
     /// The file is in the Trash and its texture released.
     PhotoDeleted
+    /// Where photos go from now on: at the start, and after the folder was chosen or reset.
+    SaveDirLoaded { dir: str, default_dir: str, display: str, custom: bool }
+    /// The photos in the folder, newest first, with the dock's texture and the gallery's.
+    GalleryLoaded { photos: Vec<CapturedPhoto>, dock_thumb: Option<Thumb>, preview: Option<Thumb>, thumbs: Vec<GalleryThumb> }
+    /// The gallery's textures after `.SyncGalleryTextures`. They replace the ones before, which are
+    /// already released unless they are in here again.
+    GalleryTexturesUpdated { preview: Option<Thumb>, thumbs: Vec<GalleryThumb> }
     ShowToast { message: str, kind: ToastKind }
 
     Quit
@@ -477,6 +555,17 @@ pub enum SideEffect {
     SavePhotoAs { path: str, file_name: str }
     /// Move the file to the Trash and release its texture; answer `.PhotoDeleted`.
     DeletePhoto { path: str }
+
+    /// Ask for a folder, starting in `current_dir`, and keep it; answer `.SaveDirLoaded` and
+    /// `.GalleryLoaded` unless the person cancels.
+    ChooseSaveFolder { current_dir: str }
+    /// Forget the folder chosen; answer `.SaveDirLoaded` and `.GalleryLoaded`.
+    ResetSaveFolder
+    /// Show `dir` in Finder.
+    RevealSaveFolder { dir: str }
+    /// Load the textures that the gallery shows in `mode`: the photo at `selected_path` large, and small
+    /// ones around `center_index`. Release the others and answer `.GalleryTexturesUpdated`.
+    SyncGalleryTextures { selected_path: Option<str>, mode: GalleryViewMode, center_index: u64 }
 
     Quit
 }

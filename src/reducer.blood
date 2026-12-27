@@ -109,8 +109,12 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
         }
         .Escape => escape(mut s)
 
-        .OpenPreview => { if s.last_photo.is_some() { open_preview(mut s) } }
-        .ClosePreview => close_preview(mut s)
+        .OpenGallery => { if s.last_photo.is_some() { open_gallery(mut s) } }
+        .CloseGallery => close_gallery(mut s)
+        // Contracts of 0.2.0 that do nothing yet.
+        .ToggleDockMinimized | .SetGalleryMode { .. } | .SelectGalleryPhoto { .. } | .GalleryPrev | .GalleryNext => ()
+        .ChooseSaveFolder | .ResetSaveFolder | .RevealSaveFolder => ()
+        .SaveDirLoaded { .. } | .GalleryLoaded { .. } | .GalleryTexturesUpdated { .. } => ()
         .CopyPhoto => {
             s.confirm_delete = false
             if s.last_photo is .Some(p) { s.effects.push(.CopyPhoto { path: p.path.clone() }) }
@@ -162,7 +166,7 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
         .PhotoDeleted => {
             s.last_photo = .None
             s.thumb = .None
-            close_preview(mut s)
+            close_gallery(mut s)
             info(mut s, "Moved to Trash")
         }
         .ShowToast { message, kind } => toast(mut s, move message, kind)
@@ -419,16 +423,16 @@ fn close_popover(mut s: glance.AppState) {
     drop_draft(mut s)
 }
 
-fn open_preview(mut s: glance.AppState) {
+fn open_gallery(mut s: glance.AppState) {
     cancel_countdown(mut s)
-    s.preview_open = true
+    s.gallery_open = true
     s.confirm_delete = false
     s.shortcuts_open = false
     close_popover(mut s)
 }
 
-fn close_preview(mut s: glance.AppState) {
-    s.preview_open = false
+fn close_gallery(mut s: glance.AppState) {
+    s.gallery_open = false
     s.confirm_delete = false
 }
 
@@ -444,8 +448,8 @@ fn escape(mut s: glance.AppState) {
         s.shortcuts_open = false
     } else if s.confirm_delete {
         s.confirm_delete = false
-    } else if s.preview_open {
-        close_preview(mut s)
+    } else if s.gallery_open {
+        close_gallery(mut s)
     } else if s.frozen {
         toggle_freeze(mut s)
     }

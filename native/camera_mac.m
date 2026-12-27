@@ -27,6 +27,7 @@
 #include <math.h>
 #include <os/lock.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -65,6 +66,12 @@ static void append_le(NSMutableData *data, uint32_t value) {
 static NSString *text_from(const uint8_t *utf8, size_t len) {
     if (!utf8) return nil;
     return [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+}
+
+// Local time as "YYYY-MM-DD-HHMMSS". Returns the length, 0 when it can't be told.
+static size_t format_stamp(time_t when, char *out, size_t cap) {
+    struct tm local;
+    return localtime_r(&when, &local) ? strftime(out, cap, "%Y-%m-%d-%H%M%S", &local) : 0;
 }
 
 static NSString *or_text(NSString *text, NSString *fallback) {
@@ -175,6 +182,18 @@ static void look_size(GlanceLook *look, uint32_t *out_w, uint32_t *out_h) {
     *out_h = h;
 }
 
+// Shrinks `w` x `h` until the longer side is at most `max_edge`, clamped to the THUMB_EDGE limits.
+// Returns the limit used.
+static uint32_t fit_edge(uint32_t max_edge, uint32_t *w, uint32_t *h) {
+    const uint32_t edge = MIN(MAX(max_edge, GLANCE_CAM_THUMB_EDGE_MIN), GLANCE_CAM_THUMB_EDGE_MAX);
+    const uint64_t longer = MAX(*w, *h);
+    if (longer > edge) {
+        *w = MAX(1u, (uint32_t)(((uint64_t)*w * edge + longer / 2) / longer));
+        *h = MAX(1u, (uint32_t)(((uint64_t)*h * edge + longer / 2) / longer));
+    }
+    return edge;
+}
+
 static size_t bytes_needed(uint32_t w, uint32_t h, size_t stride) {
     return stride * (h - 1) + (size_t)w * 4;
 }
@@ -207,6 +226,18 @@ static void release_frame(void *info, const void *data, size_t size) {
     CFRelease(info);
 }
 
+static NSData *png_from_image(CGImageRef image) {
+    if (!image) return nil;
+    NSMutableData *png = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)png,
+                                                                  (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+    if (!dest) return nil;
+    CGImageDestinationAddImage(dest, image, NULL);
+    bool ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok && png.length > 0 ? png : nil;
+}
+
 static NSData *png_from_picture(GlanceFrame *picture) {
     size_t row = (size_t)picture->w * 4;
     CGDataProviderRef provider = CGDataProviderCreateWithData((void *)CFBridgingRetain(picture), picture->px,
@@ -216,21 +247,11 @@ static NSData *png_from_picture(GlanceFrame *picture) {
     CGBitmapInfo layout = (CGBitmapInfo)((uint32_t)kCGImageAlphaNoneSkipFirst | (uint32_t)kCGBitmapByteOrder32Little);
     CGImageRef image = CGImageCreate(picture->w, picture->h, 8, 32, row, srgb, layout, provider, NULL, false,
                                      kCGRenderingIntentDefault);
-    NSMutableData *png = [NSMutableData data];
-    bool ok = false;
-    if (image) {
-        CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)png,
-                                                                      (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
-        if (dest) {
-            CGImageDestinationAddImage(dest, image, NULL);
-            ok = CGImageDestinationFinalize(dest);
-            CFRelease(dest);
-        }
-        CGImageRelease(image);
-    }
+    NSData *png = png_from_image(image);
+    CGImageRelease(image);
     CGColorSpaceRelease(srgb);
     CGDataProviderRelease(provider);
-    return ok && png.length > 0 ? png : nil;
+    return png;
 }
 
 // ---- Demo picture ----
@@ -1544,7 +1565,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 @interface GlancePhoto : NSObject {
 @public
     NSData *bytes;
-    uint64_t owner;
+    uint64_t owner; // The camera's handle; 0 for a file from the gallery.
 }
 @end
 
@@ -1568,15 +1589,23 @@ static GlanceCamera *camera_for(uint64_t cam) {
     return camera;
 }
 
+// With g_lock held.
+static uint64_t add_photo_locked(NSData *png, uint64_t owner) {
+    GlancePhoto *photo = [[GlancePhoto alloc] init];
+    photo->bytes = png;
+    photo->owner = owner;
+    if (!g_photos) g_photos = [NSMutableDictionary dictionary];
+    uint64_t token = g_next++;
+    g_photos[@(token)] = photo;
+    return token;
+}
+
 uint64_t glance_cam_create(void) {
     @autoreleasepool {
         GlanceCamera *camera = [[GlanceCamera alloc] init];
         if (!camera) return 0;
         os_unfair_lock_lock(&g_lock);
-        if (!g_cameras) {
-            g_cameras = [NSMutableDictionary dictionary];
-            g_photos = [NSMutableDictionary dictionary];
-        }
+        if (!g_cameras) g_cameras = [NSMutableDictionary dictionary];
         uint64_t cam = g_next++;
         g_cameras[@(cam)] = camera;
         os_unfair_lock_unlock(&g_lock);
@@ -1765,16 +1794,11 @@ int32_t glance_cam_capture_png(uint64_t cam, uint64_t epoch, float aspect, uint6
         int32_t result = GLANCE_CAM_ERR_FAILED;
         NSData *png = [camera capturePNGOfEpoch:epoch aspect:aspect picture:&picture result:&result];
         if (!png) return result;
-        GlancePhoto *photo = [[GlancePhoto alloc] init];
-        photo->bytes = png;
-        photo->owner = cam;
         os_unfair_lock_lock(&g_lock);
         // Destroyed meanwhile: nobody would free the token.
-        bool alive = g_cameras[@(cam)] != nil;
-        uint64_t token = g_next++;
-        if (alive) g_photos[@(token)] = photo;
+        uint64_t token = g_cameras[@(cam)] ? add_photo_locked(png, cam) : 0;
         os_unfair_lock_unlock(&g_lock);
-        if (!alive) return GLANCE_CAM_ERR_INVALID;
+        if (token == 0) return GLANCE_CAM_ERR_INVALID;
         put_u64(out_token, token);
         put_u64(out_len, png.length);
         put_u32(out_w, picture->w);
@@ -1811,13 +1835,8 @@ int32_t glance_cam_copy_thumb_rgba(uint64_t cam, uint32_t max_edge, uint8_t *dst
         if (!camera) return GLANCE_CAM_ERR_INVALID;
         GlanceFrame *source = [camera thumbSource];
         if (!source) return GLANCE_CAM_ERR_NO_FRAME;
-        uint32_t edge = MIN(MAX(max_edge, GLANCE_CAM_THUMB_EDGE_MIN), GLANCE_CAM_THUMB_EDGE_MAX);
-        uint32_t longer = MAX(source->w, source->h);
         uint32_t w = source->w, h = source->h;
-        if (longer > edge) {
-            w = MAX(1u, (uint32_t)(((uint64_t)source->w * edge + longer / 2) / longer));
-            h = MAX(1u, (uint32_t)(((uint64_t)source->h * edge + longer / 2) / longer));
-        }
+        (void)fit_edge(max_edge, &w, &h);
         put_u32(out_w, w);
         put_u32(out_h, h);
         if (!dst || dst_len < (size_t)w * h * 4) return GLANCE_CAM_ERR_BUFFER_TOO_SMALL;
@@ -1832,11 +1851,8 @@ int32_t glance_cam_copy_thumb_rgba(uint64_t cam, uint32_t max_edge, uint8_t *dst
 }
 
 size_t glance_cam_local_timestamp(uint8_t *out, size_t out_len) {
-    time_t now = time(NULL);
-    struct tm local;
     char text[32];
-    if (!localtime_r(&now, &local)) return 0;
-    size_t len = strftime(text, sizeof text, "%Y-%m-%d-%H%M%S", &local);
+    size_t len = format_stamp(time(NULL), text, sizeof text);
     if (len > 0 && out && out_len >= len) memcpy(out, text, len);
     return len;
 }
@@ -1863,6 +1879,245 @@ int32_t glance_cam_trash_file(const uint8_t *path, size_t path_len) {
             if (cause.code == NSFileWriteNoPermissionError) return EACCES;
         }
         return EIO;
+    }
+}
+
+// ---- Gallery ----
+
+// Nil unless it is text that can name a file.
+static NSString *path_from(const uint8_t *utf8, size_t len) {
+    if (!utf8 || len == 0 || memchr(utf8, 0, len)) return nil;
+    return text_from(utf8, len);
+}
+
+// Null unless `path` is a file, or a link to one, that ImageIO knows. Opening a pipe would never return.
+static CGImageSourceRef create_source(NSString *path) CF_RETURNS_RETAINED {
+    struct stat info;
+    if (stat(path.UTF8String, &info) != 0 || !S_ISREG(info.st_mode)) return NULL;
+    NSDictionary *options = @{ (__bridge id)kCGImageSourceShouldCache : @NO };
+    return CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path isDirectory:NO],
+                                      (__bridge CFDictionaryRef)options);
+}
+
+static uint32_t positive_u32(id number) {
+    if (![number isKindOfClass:NSNumber.class]) return 0;
+    long long value = [(NSNumber *)number longLongValue];
+    return value > 0 && value <= UINT32_MAX ? (uint32_t)value : 0;
+}
+
+// The picture's size as shown, after its EXIF orientation, from the header alone.
+static bool read_header(CGImageSourceRef source, uint32_t *out_w, uint32_t *out_h, uint32_t *out_orientation) {
+    NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    uint32_t w = positive_u32(about[(__bridge id)kCGImagePropertyPixelWidth]);
+    uint32_t h = positive_u32(about[(__bridge id)kCGImagePropertyPixelHeight]);
+    if (w == 0 || h == 0) return false;
+    uint32_t orientation = positive_u32(about[(__bridge id)kCGImagePropertyOrientation]);
+    if (orientation < 1 || orientation > 8) orientation = 1;
+    *out_w = orientation >= 5 ? h : w;
+    *out_h = orientation >= 5 ? w : h;
+    *out_orientation = orientation;
+    return true;
+}
+
+static bool is_transparent(CGImageRef image) {
+    CGImageAlphaInfo alpha = CGImageGetAlphaInfo(image);
+    return alpha != kCGImageAlphaNone && alpha != kCGImageAlphaNoneSkipFirst && alpha != kCGImageAlphaNoneSkipLast;
+}
+
+// An empty sRGB canvas of RGBA bytes, over `px` or memory of its own when that is null.
+static CGContextRef create_canvas(void *px, uint32_t w, uint32_t h, CGImageAlphaInfo alpha) CF_RETURNS_RETAINED {
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGBitmapInfo layout = (CGBitmapInfo)((uint32_t)alpha | (uint32_t)kCGBitmapByteOrder32Big);
+    CGContextRef canvas = CGBitmapContextCreate(px, w, h, 8, (size_t)w * 4, srgb, layout);
+    CGColorSpaceRelease(srgb);
+    if (canvas) CGContextSetInterpolationQuality(canvas, kCGInterpolationHigh);
+    return canvas;
+}
+
+// Places the unit square, where an image is drawn, so that a picture with this EXIF orientation fills
+// `w` x `h` upright. Core Graphics counts y from the bottom.
+static CGAffineTransform upright(uint32_t orientation, CGFloat w, CGFloat h) {
+    switch (orientation) {
+        case 2: return CGAffineTransformMake(-w, 0, 0, h, w, 0);  // Mirrored.
+        case 3: return CGAffineTransformMake(-w, 0, 0, -h, w, h); // Upside down.
+        case 4: return CGAffineTransformMake(w, 0, 0, -h, 0, h);
+        case 5: return CGAffineTransformMake(0, -h, -w, 0, w, h);
+        case 6: return CGAffineTransformMake(0, -h, w, 0, 0, h);  // Its top is on the right.
+        case 7: return CGAffineTransformMake(0, h, w, 0, 0, 0);
+        case 8: return CGAffineTransformMake(0, h, -w, 0, w, 0);  // Its top is on the left.
+        default: return CGAffineTransformMake(w, 0, 0, h, 0, 0);
+    }
+}
+
+@interface GlanceFile : NSObject {
+@public
+    NSString *name;
+    struct timespec changed;
+    uint64_t size;
+}
+@end
+
+@implementation GlanceFile
+
+- (NSComparisonResult)compareNewestFirst:(GlanceFile *)other {
+    if (changed.tv_sec != other->changed.tv_sec) return changed.tv_sec > other->changed.tv_sec ? NSOrderedAscending : NSOrderedDescending;
+    if (changed.tv_nsec != other->changed.tv_nsec) return changed.tv_nsec > other->changed.tv_nsec ? NSOrderedAscending : NSOrderedDescending;
+    return [other->name compare:name options:NSLiteralSearch];
+}
+
+@end
+
+// The files in `folder`, which ends in a slash, that are named like pictures.
+static NSArray<GlanceFile *> *picture_files(NSString *folder) {
+    NSSet<NSString *> *kinds = [NSSet setWithObjects:@"png", @"jpg", @"jpeg", @"heic", @"webp", nil];
+    NSMutableArray<GlanceFile *> *files = [NSMutableArray array];
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:NULL]) {
+        if ([name hasPrefix:@"."] || ![kinds containsObject:name.pathExtension.lowercaseString]) continue;
+        struct stat info;
+        if (lstat([folder stringByAppendingString:name].UTF8String, &info) != 0 || !S_ISREG(info.st_mode)) continue;
+        if (info.st_flags & (UF_HIDDEN | SF_DATALESS)) continue;
+        GlanceFile *file = [[GlanceFile alloc] init];
+        file->name = name;
+        file->changed = info.st_mtimespec;
+        file->size = info.st_size > 0 ? (uint64_t)info.st_size : 0;
+        [files addObject:file];
+    }
+    [files sortUsingSelector:@selector(compareNewestFirst:)];
+    return files;
+}
+
+static bool append_text(NSMutableData *data, NSString *text) {
+    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (utf8.length == 0 || utf8.length > UINT32_MAX) return false;
+    append_le(data, (uint32_t)utf8.length);
+    [data appendData:utf8];
+    return true;
+}
+
+// `file` as scan_folder writes it; nil when it does not read as a picture.
+static NSData *pack_file(GlanceFile *file, NSString *folder) {
+    NSString *path = [folder stringByAppendingString:file->name];
+    CGImageSourceRef source = create_source(path);
+    if (!source) return nil;
+    uint32_t w, h, orientation;
+    bool known = read_header(source, &w, &h, &orientation);
+    CFRelease(source);
+    char stamp[32];
+    if (!known || format_stamp(file->changed.tv_sec, stamp, sizeof stamp) == 0) return nil;
+    NSMutableData *packed = [NSMutableData data];
+    append_le(packed, (uint32_t)(file->size & UINT32_MAX));
+    append_le(packed, (uint32_t)(file->size >> 32));
+    append_le(packed, w);
+    append_le(packed, h);
+    return append_text(packed, path) && append_text(packed, file->name) && append_text(packed, @(stamp)) ? packed : nil;
+}
+
+size_t glance_cam_scan_folder(const uint8_t *dir, size_t dir_len, uint32_t max_items, uint8_t *out, size_t out_len) {
+    @autoreleasepool {
+        NSString *folder = path_from(dir, dir_len);
+        if (!folder) return 0;
+        // The paths are spelled as Glance spells those of its own photos.
+        while ([folder hasSuffix:@"/"]) folder = [folder substringToIndex:folder.length - 1];
+        folder = [folder stringByAppendingString:@"/"];
+        const uint32_t most = MIN(MAX(max_items, 1u), GLANCE_CAM_SCAN_ITEMS_MAX);
+        uint32_t count = 0;
+        NSMutableData *items = [NSMutableData data];
+        for (GlanceFile *file in picture_files(folder)) {
+            if (count == most) break;
+            @autoreleasepool {
+                NSData *packed = pack_file(file, folder);
+                if (!packed) continue;
+                [items appendData:packed];
+                count++;
+            }
+        }
+        if (count == 0) return 0;
+        NSMutableData *all = [NSMutableData dataWithCapacity:items.length + sizeof count];
+        append_le(all, count);
+        [all appendData:items];
+        return put_data(all, out, out_len);
+    }
+}
+
+int32_t glance_cam_load_image_rgba(const uint8_t *path, size_t path_len, uint32_t max_edge, uint8_t *dst,
+                                   size_t dst_len, uint32_t *out_w, uint32_t *out_h) {
+    put_u32(out_w, 0);
+    put_u32(out_h, 0);
+    @autoreleasepool {
+        NSString *file = path_from(path, path_len);
+        if (!file) return GLANCE_CAM_ERR_INVALID;
+        CGImageSourceRef source = create_source(file);
+        if (!source) return GLANCE_CAM_ERR_FAILED;
+        uint32_t w, h, orientation;
+        if (!read_header(source, &w, &h, &orientation)) {
+            CFRelease(source);
+            return GLANCE_CAM_ERR_FAILED;
+        }
+        const uint32_t edge = fit_edge(max_edge, &w, &h);
+        const size_t needed = (size_t)w * h * 4; // At most THUMB_EDGE_MAX squared.
+        if (!dst || dst_len < needed) {
+            CFRelease(source);
+            put_u32(out_w, w);
+            put_u32(out_h, h);
+            return GLANCE_CAM_ERR_BUFFER_TOO_SMALL;
+        }
+        NSDictionary *options = @{
+            (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+            (__bridge id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+            (__bridge id)kCGImageSourceThumbnailMaxPixelSize : @(edge),
+        };
+        CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+        CFRelease(source);
+        if (!image) return GLANCE_CAM_ERR_FAILED;
+        const bool transparent = is_transparent(image);
+        // The canvas only adds to what is there.
+        memset(dst, 0, needed);
+        CGContextRef canvas = create_canvas(dst, w, h, kCGImageAlphaPremultipliedLast);
+        // ImageIO rounds the shorter side its own way, so this may stretch it by a pixel.
+        if (canvas) CGContextDrawImage(canvas, CGRectMake(0, 0, w, h), image);
+        bool ok = canvas != NULL;
+        CGContextRelease(canvas);
+        CGImageRelease(image);
+        // A canvas can't hold straight alpha, which is what the window takes.
+        vImage_Buffer px = { .data = dst, .height = h, .width = w, .rowBytes = (size_t)w * 4 };
+        if (ok && transparent) ok = vImageUnpremultiplyData_RGBA8888(&px, &px, kvImageNoFlags) == kvImageNoError;
+        if (!ok) return GLANCE_CAM_ERR_FAILED;
+        put_u32(out_w, w);
+        put_u32(out_h, h);
+        return GLANCE_CAM_OK;
+    }
+}
+
+int32_t glance_cam_load_image_png(const uint8_t *path, size_t path_len, uint64_t *out_token, uint64_t *out_len) {
+    put_u64(out_token, 0);
+    put_u64(out_len, 0);
+    @autoreleasepool {
+        NSString *file = path_from(path, path_len);
+        if (!file || !out_token) return GLANCE_CAM_ERR_INVALID;
+        CGImageSourceRef source = create_source(file);
+        if (!source) return GLANCE_CAM_ERR_FAILED;
+        uint32_t w, h, orientation;
+        bool fits = read_header(source, &w, &h, &orientation) && w <= kRawEdgeMax && h <= kRawEdgeMax;
+        CGImageRef stored = fits ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
+        CFRelease(source);
+        if (!stored) return GLANCE_CAM_ERR_FAILED;
+        CGContextRef canvas = create_canvas(NULL, w, h, is_transparent(stored) ? kCGImageAlphaPremultipliedLast : kCGImageAlphaNoneSkipLast);
+        if (canvas) {
+            CGContextConcatCTM(canvas, upright(orientation, w, h));
+            CGContextDrawImage(canvas, CGRectMake(0, 0, 1, 1), stored);
+        }
+        CGImageRelease(stored);
+        CGImageRef turned = canvas ? CGBitmapContextCreateImage(canvas) : NULL;
+        NSData *png = png_from_image(turned);
+        CGImageRelease(turned);
+        CGContextRelease(canvas);
+        if (!png) return GLANCE_CAM_ERR_FAILED;
+        os_unfair_lock_lock(&g_lock);
+        uint64_t token = add_photo_locked(png, 0);
+        os_unfair_lock_unlock(&g_lock);
+        put_u64(out_token, token);
+        put_u64(out_len, png.length);
+        return GLANCE_CAM_OK;
     }
 }
 

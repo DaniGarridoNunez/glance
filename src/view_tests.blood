@@ -58,8 +58,8 @@ fn name(msg: glance.Msg) -> str {
         .ClosePopover => "ClosePopover"
         .ToggleShortcuts => "ToggleShortcuts"
         .Escape => "Escape"
-        .OpenPreview => "OpenPreview"
-        .ClosePreview => "ClosePreview"
+        .OpenGallery => "OpenGallery"
+        .CloseGallery => "CloseGallery"
         .CopyPhoto => "CopyPhoto"
         .RevealPhoto => "RevealPhoto"
         .SavePhotoAs => "SavePhotoAs"
@@ -268,7 +268,7 @@ test "quick tools fit" {
 
 test "the preview fits with and without its picture, wide or tall" {
     let s = with_photo()
-    s.preview_open = true
+    s.gallery_open = true
     s.toast = .Some(glance.Toast { message: "Copied to clipboard", kind: .Success, started_ns: T0 })
     check_everywhere("preview", s)
     s.thumb = .Some(glance.Thumb { image: 7, width: 576, height: 1024 })
@@ -549,7 +549,7 @@ test "the custom timer says what it takes" {
 
 test "Delete stands apart from the other buttons" {
     let s = with_photo()
-    s.preview_open = true
+    s.gallery_open = true
     let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
     for size in sizes {
         for confirm in [false, true] {
@@ -577,7 +577,7 @@ test "the dock sends its messages at both sizes" {
     let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
     for size in sizes {
         let (w, h) = size
-        assert clicked_at(s, w, h, dock_key("thumb")) == [name(.OpenPreview)]
+        assert clicked_at(s, w, h, dock_key("thumb")) == [name(.OpenGallery)]
         assert clicked_at(s, w, h, dock_key("mirror")) == [name(.ToggleMirror)]
         assert clicked_at(s, w, h, dock_key("shutter")) == [name(.Shutter)]
         assert clicked_at(s, w, h, dock_key("timer")) == [name(.TogglePopover { popover: .Timer })]
@@ -593,7 +593,7 @@ test "the last photo opens even without its thumbnail" {
     let s = with_photo()
     s.thumb = .None
     let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
-    for size in sizes { assert clicked_at(s, size.0, size.1, dock_key("thumb")) == [name(.OpenPreview)] }
+    for size in sizes { assert clicked_at(s, size.0, size.1, dock_key("thumb")) == [name(.OpenGallery)] }
     s.last_photo = .None
     assert clicked(s, dock_key("thumb")).is_empty()
 }
@@ -670,7 +670,7 @@ test "a click outside closes a popover, and the dock still works beside it" {
 
 test "the preview's buttons send their messages at both sizes" {
     let s = with_photo()
-    s.preview_open = true
+    s.gallery_open = true
     let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
     for size in sizes {
         let (w, h) = size
@@ -678,7 +678,7 @@ test "the preview's buttons send their messages at both sizes" {
         assert clicked_at(s, w, h, sheet_key("actions", "reveal")) == [name(.RevealPhoto)]
         assert clicked_at(s, w, h, sheet_key("actions", "save")) == [name(.SavePhotoAs)]
         assert clicked_at(s, w, h, sheet_key("actions", "delete")) == [name(.DeletePhoto)]
-        assert clicked_at(s, w, h, sheet_key("actions", "done")) == [name(.ClosePreview)]
+        assert clicked_at(s, w, h, sheet_key("actions", "done")) == [name(.CloseGallery)]
     }
 }
 
@@ -803,12 +803,12 @@ test "a click on another camera is still that camera when the list moves under i
 
 test "sheets take the keyboard" {
     let s = with_photo()
-    s.preview_open = true
+    s.gallery_open = true
     let cmd = ui.Mods { cmd: true }
     assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]
     assert typed(s, .Char { ch: 'c' }, cmd) == [name(.CopyPhoto)]
     assert typed(s, .Char { ch: 's' }, cmd) == [name(.SavePhotoAs)]
-    assert typed(s, .Space, ui.Mods {}) == [name(.ClosePreview)]
+    assert typed(s, .Space, ui.Mods {}) == [name(.CloseGallery)]
     assert char_key(s, 'm').is_empty()
     s.shortcuts_open = true
     assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]

@@ -300,6 +300,8 @@ fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui
         }
         .SavePhotoAs { path, file_name } => save_as(mut l, path, file_name)
         .DeletePhoto { path } => delete(mut l, mut sh, path)
+        // Contracts of 0.2.0 that the reducer does not ask for yet.
+        .ChooseSaveFolder { .. } | .ResetSaveFolder | .RevealSaveFolder { .. } | .SyncGalleryTextures { .. } => ()
         .Quit => { l.quit = true }
     }
 }

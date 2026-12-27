@@ -571,7 +571,7 @@ test "a disconnect cancels the countdown, the photo and the freeze" {
 
 test "opening anything over the picture ends the countdown without a photo" {
     let msgs: Vec<glance.Msg> = [
-        .OpenPreview, .ToggleShortcuts, .SavePhotoAs, .EditCustomTimer
+        .OpenGallery, .ToggleShortcuts, .SavePhotoAs, .EditCustomTimer
         .TogglePopover { popover: .Timer }, .TogglePopover { popover: .Camera }, .TogglePopover { popover: .Tools }
     ]
     for m in move msgs {
@@ -625,7 +625,7 @@ test "Escape dismisses one layer at a time" {
     s.timer_draft.editing = true
     s.popover = .Timer
     s.shortcuts_open = true
-    s.preview_open = true
+    s.gallery_open = true
     s.confirm_delete = true
     s.frozen = true
     let _ = send(mut s, .Escape)
@@ -637,9 +637,9 @@ test "Escape dismisses one layer at a time" {
     let _ = send(mut s, .Escape)
     assert !s.shortcuts_open && s.confirm_delete
     let _ = send(mut s, .Escape)
-    assert !s.confirm_delete && s.preview_open
+    assert !s.confirm_delete && s.gallery_open
     let _ = send(mut s, .Escape)
-    assert !s.preview_open && s.frozen
+    assert !s.gallery_open && s.frozen
     assert send(mut s, .Escape) == [.SetFrozen { on: false }, level()]
     assert !s.frozen
     assert send(mut s, .Escape).is_empty()
@@ -657,7 +657,7 @@ test "the HUD hides after 2.5 idle seconds and returns on activity" {
 
 test "whatever is open holds the HUD" {
     let msgs: Vec<glance.Msg> = [
-        .TogglePopover { popover: .Tools }, .Shutter, .ToggleFreeze, .OpenPreview, .ToggleShortcuts
+        .TogglePopover { popover: .Tools }, .Shutter, .ToggleFreeze, .OpenGallery, .ToggleShortcuts
         .CameraStatusChanged { status: .Error { message: "gone" } }
     ]
     for m in move msgs {
@@ -687,7 +687,7 @@ test "a saved photo keeps the camera in view, then opens, acts and is deleted" {
     let _ = send(mut s, .Shutter)
     let thumb = glance.Thumb { image: 7, width: 4, height: 3 }
     assert send(mut s, .PhotoSaved { photo: photo(), thumb: .Some(thumb) }).is_empty()
-    assert !s.capturing && !s.preview_open && s.can_shoot() && s.last_photo == .Some(photo()) && s.thumb == .Some(thumb)
+    assert !s.capturing && !s.gallery_open && s.can_shoot() && s.last_photo == .Some(photo()) && s.thumb == .Some(thumb)
     assert s.toast == .Some(glance.Toast { message: "Saved Glance-1.png", kind: .Success, started_ns: T0 })
 
     s.toast = .None
@@ -698,23 +698,23 @@ test "a saved photo keeps the camera in view, then opens, acts and is deleted" {
     assert send(mut s, .DeletePhoto) == [.DeletePhoto { path: "/p/Glance-1.png" }]
     assert s.toast.is_none() && s.last_photo.is_some()
 
-    let _ = send(mut s, .ClosePreview)
-    assert !s.preview_open
+    let _ = send(mut s, .CloseGallery)
+    assert !s.gallery_open
     s.popover = .Tools
-    let _ = send(mut s, .OpenPreview)
-    assert s.preview_open && s.popover == .None
+    let _ = send(mut s, .OpenGallery)
+    assert s.gallery_open && s.popover == .None
     let _ = send(mut s, .PhotoDeleted)
-    assert s.last_photo.is_none() && s.thumb.is_none() && !s.preview_open
+    assert s.last_photo.is_none() && s.thumb.is_none() && !s.gallery_open
     assert toast_text(s) == "Moved to Trash"
 }
 
 test "deleting takes two presses in a row" {
     let s = live()
     s.last_photo = .Some(photo())
-    let _ = send(mut s, .OpenPreview)
+    let _ = send(mut s, .OpenGallery)
     assert send(mut s, .DeletePhoto).is_empty()
-    assert s.confirm_delete && s.preview_open
-    let others: Vec<glance.Msg> = [.CopyPhoto, .RevealPhoto, .SavePhotoAs, .ClosePreview, .OpenPreview, .Escape, .ToggleShortcuts]
+    assert s.confirm_delete && s.gallery_open
+    let others: Vec<glance.Msg> = [.CopyPhoto, .RevealPhoto, .SavePhotoAs, .CloseGallery, .OpenGallery, .Escape, .ToggleShortcuts]
     for m in move others {
         s.confirm_delete = true
         s.shortcuts_open = false
@@ -747,9 +747,9 @@ test "a failed photo frees the shutter" {
 
 test "photo actions do nothing without a photo" {
     let s = live()
-    let msgs: Vec<glance.Msg> = [.OpenPreview, .CopyPhoto, .RevealPhoto, .SavePhotoAs, .DeletePhoto]
+    let msgs: Vec<glance.Msg> = [.OpenGallery, .CopyPhoto, .RevealPhoto, .SavePhotoAs, .DeletePhoto]
     for m in move msgs { assert send(mut s, move m).is_empty() }
-    assert !s.preview_open
+    assert !s.gallery_open
 }
 
 // ---- Any sequence ----
@@ -775,7 +775,7 @@ fn any_msg(mut random: std.Tape, now_ns: u64) -> glance.Msg {
         19 => .FeedUploaded { width: 64, height: 48, epoch: random.pick(9) }
         20 => .TogglePopover { popover: .Tools }
         21 => .ToggleShortcuts
-        22 => .OpenPreview
+        22 => .OpenGallery
         _ => .NextCamera
     }
 }
@@ -792,7 +792,7 @@ test "no sequence of messages breaks the state" (seed: u64, mut random: std.Tape
         if s.timer is .Custom(n) { assert n >= 1 && n <= 60 }
         assert s.active_device.is_none() || s.active_index().is_some()
         assert s.status.is_live() || !takes_photo(work) && !s.can_shoot()
-        if s.countdown.is_some() { assert s.popover == .None && !s.shortcuts_open && !s.preview_open }
+        if s.countdown.is_some() { assert s.popover == .None && !s.shortcuts_open && !s.gallery_open }
         assert s.timer_draft.editing || s.timer_draft.text == "${s.timer_draft.secs}"
         if s.countdown is .Some(c) { assert c.epoch == s.feed_epoch && s.status.is_live() && !s.capturing && !c.is_due(s.now_ns) }
         assert !s.timer_draft.editing || s.popover == .Timer

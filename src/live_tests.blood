@@ -46,7 +46,7 @@ test "photos are saved, share one texture and are deleted" {
         for n in 0u64..3 {
             send(mut l, .Shutter)
             perform_all(mut l, mut w, mut sh)
-            assert !l.s.capturing && !l.s.preview_open
+            assert !l.s.capturing && !l.s.gallery_open
             let .Some(thumb) = l.s.thumb else { assert false; return }
             if n > 0 { assert thumb.image == texture }
             texture = thumb.image

@@ -39,7 +39,7 @@ pub fn state_of(name: str) -> Option<glance.AppState> {
                 path: "/nowhere/Glance-2026-12-27-094100.png", file_name: "Glance-2026-12-27-094100.png"
                 width: glance.live.DEMO_W, height: glance.live.DEMO_H, size_bytes: 1_240_000, timestamp_label: "2026-12-27-094100"
             })
-            s.preview_open = true
+            s.gallery_open = true
             s.confirm_delete = name == "delete"
         }
         "shortcuts" => { s.shortcuts_open = true }

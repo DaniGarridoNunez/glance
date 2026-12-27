@@ -460,7 +460,80 @@ priv fn looks_like_stamp(text: Vec<u8>) -> bool {
     true
 }
 
+/// What the bridge would write for `photos`.
+priv fn pack_photos(photos: Vec<glance.CapturedPhoto>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32(mut out, photos.len().to_u32())
+    for p in photos {
+        push_u32(mut out, (p.size_bytes & 0xFFFF_FFFF).to_u32())
+        push_u32(mut out, (p.size_bytes >> 32).to_u32())
+        push_u32(mut out, p.width)
+        push_u32(mut out, p.height)
+        for text in [p.path.clone(), p.file_name.clone(), p.timestamp_label.clone()] {
+            push_u32(mut out, text.len().to_u32())
+            for byte in std.bytes.of_str(text) { out.push(byte) }
+        }
+    }
+    out
+}
+
+priv fn photo_file(dir: str, name: str, width: u32, height: u32) -> glance.CapturedPhoto {
+    glance.CapturedPhoto { path: "$dir/$name", file_name: name.clone(), width, height, size_bytes: 9, timestamp_label: "2026-01-02-030405" }
+}
+
+test "a packed folder reads back, and a broken one is harmless" {
+    let photos: Vec<glance.CapturedPhoto> = [glance.CapturedPhoto { size_bytes: 0x1_2345_6789, ..photo_file("/p", "Cámara.png", 1280, 720) }, photo_file("/p", "b.jpg", 3, 4)]
+    let packed = pack_photos(photos)
+    assert unpack_photos(packed) == photos
+    assert unpack_photos([]).is_empty()
+    for len in 0..packed.len() {
+        let cut = packed.clone()
+        cut.truncate(len)
+        assert unpack_photos(cut).len() < 2
+    }
+    // A count that promises far more than there is.
+    assert unpack_photos([255, 255, 255, 255]).is_empty()
+}
+
 // ---- CameraHost.Live ----
+
+test "the live host lists and loads the photos in a folder, without a camera" {
+    provide { std.sys.Host, CameraSys, CameraHost.Live } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "glance-gallery-${std.sys.Fs.temp_seed("").1}")
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        assert CameraHost.scan_folder(dir, 10).is_empty()
+        std.sys.Fs.make_dir_all(dir)?
+        assert CameraHost.scan_folder(dir, 10).is_empty()
+
+        let pixels: Vec<u8> = []
+        for _ in 0..40 * 20 { for part in [200u8, 100, 50, 255] { pixels.push(part) } }
+        let png = image.png_encode(image.Image { w: 40, h: 20, pixels: pixels.clone() })?
+        // Names long enough that the list outgrows the first buffer.
+        let long = "x"
+        for _ in 0..7 { long = "$long$long" }
+        for i in 0..200u64 { std.sys.Fs.write("$dir/$long-$i.png", png)? }
+        std.sys.Fs.write("$dir/notes.txt", png)?
+        let photos = CameraHost.scan_folder(dir, glance.MAX_GALLERY_ITEMS)
+        assert photos.len() == 200 && pack_photos(photos).len() > FOLDER_CAP
+        assert CameraHost.scan_folder(dir, 3) == photos.slice(0, 3)
+        let first = photos[0].clone()
+        assert first.path == std.path.join(dir, first.file_name)
+        assert first.width == 40 && first.height == 20 && first.size_bytes == png.len()
+        assert looks_like_stamp(std.bytes.of_str(first.timestamp_label))
+
+        let whole = CameraHost.load_image_rgba(first.path, 192)?
+        assert whole.width == 40 && whole.height == 20 && whole.rgba == pixels
+        let small = CameraHost.load_image_rgba(first.path, 20)?
+        assert small.width == 20 && small.height == 10 && small.rgba.len() == 20 * 10 * 4
+        let copy = CameraHost.load_image_png(first.path)?
+        assert starts_like_png(copy) && image.png_decode(copy, image.Caps {}, .Libpng)?.pixels == pixels
+
+        for bad in ["", "$dir/none.png", dir.clone()] {
+            assert (try CameraHost.load_image_rgba(bad, 64)).err() == .Some(unreadable())
+            assert (try CameraHost.load_image_png(bad)).err() == .Some(unreadable())
+        }
+    }
+}
 
 test "the live host runs the demo from open to close" {
     provide { CameraSys, CameraHost.Live } {
@@ -573,6 +646,29 @@ test "the fake host crops photos and refuses stale ones as the bridge does" {
         CameraHost.render_demo_frame(32, 16, 0)?
         assert CameraHost.status_snapshot() == .Live
         assert (try CameraHost.capture_png(last.epoch, 0.0)).err() == .Some(CameraError.Stale)
+    }
+}
+
+test "the fake host has the picture files it is given" {
+    provide { CameraHost.Fake } {
+        assert CameraHost.scan_folder("/p", 10).is_empty()
+        let files: Vec<glance.CapturedPhoto> = [photo_file("/p", "c.png", 400, 200), photo_file("/q", "b.png", 8, 8), photo_file("/p", "a.jpg", 20, 40)]
+        CameraFake.camera({ mut f => f.files = files.clone() })
+        assert CameraHost.scan_folder("/p", 10) == [files[0].clone(), files[2].clone()]
+        assert CameraHost.scan_folder("/p", 0) == [files[0].clone()]
+
+        let small = CameraHost.load_image_rgba("/p/c.png", 100)?
+        assert small.width == 100 && small.height == 50 && small.rgba.len() == 100 * 50 * 4
+        assert std.bytes.cmp(small.rgba[0..4], file_colour("/p/c.png")) == .Equal
+        assert file_colour("/p/c.png") != file_colour("/p/d.png")
+        let copy = image.png_decode(CameraHost.load_image_png("/p/a.jpg")?, image.Caps {}, .Libpng)?
+        assert copy.w == 20 && copy.h == 40
+        assert (try CameraHost.load_image_rgba("/p/b.png", 64)).err() == .Some(unreadable())
+        CameraFake.camera({ mut f => {
+            assert f.calls == ["load_image_rgba /p/c.png", "load_image_png /p/a.jpg", "load_image_rgba /p/b.png"]
+            f.load_error = .Some(CameraError.System { message: "Full." })
+        } })
+        assert (try CameraHost.load_image_png("/p/a.jpg")).err() == .Some(CameraError.System { message: "Full." })
     }
 }
 

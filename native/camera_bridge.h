@@ -63,6 +63,7 @@
 #define GLANCE_CAM_ZOOM_MAX       2.5f
 #define GLANCE_CAM_THUMB_EDGE_MIN 16u
 #define GLANCE_CAM_THUMB_EDGE_MAX 2048u
+#define GLANCE_CAM_SCAN_ITEMS_MAX 1024u
 #define GLANCE_CAM_DEMO_EDGE_MIN  16u
 #define GLANCE_CAM_DEMO_EDGE_MAX  4096u
 
@@ -76,7 +77,7 @@ extern "C" {
 // Defaults: mirrored, zoom 1.0, not frozen, not demo, SESSION_IDLE.
 uint64_t glance_cam_create(void);
 // Stops capture, waits for in-flight callbacks, closes the pipe and frees everything, including
-// PNG tokens that were never freed. Safe on 0 and on a handle already destroyed.
+// capture_png tokens that were never freed. Safe on 0 and on a handle already destroyed.
 void glance_cam_destroy(uint64_t cam);
 
 // ---- Capture control ----
@@ -203,6 +204,36 @@ int32_t glance_cam_publish_exclusive(const uint8_t *from, size_t from_len, const
 // Moves the file at the UTF-8 `path` to the Trash, where Finder can put it back. Returns 0, or a
 // positive errno: ENOENT when there is no such file.
 int32_t glance_cam_trash_file(const uint8_t *path, size_t path_len);
+
+// ---- Gallery ----
+//
+// These read files and need no camera. Paths are UTF-8.
+
+// Lists the pictures directly inside the folder `dir`, newest first by modification time, then by name
+// from last to first. Counts regular files named .png, .jpg, .jpeg, .heic or .webp in any case; leaves
+// out hidden files, symbolic links, files whose header does not read as a picture, and files that iCloud
+// keeps only online, which would have to be downloaded. Reads headers only and never decodes a picture.
+// `max_items` is clamped to 1..SCAN_ITEMS_MAX. Returns the full length and writes only when `out_len`
+// holds it all; the folder can change between calls, so check the length again. 0 when there are no
+// pictures, or `dir` is missing, unreadable or not valid.
+//
+//   u32 count, then for each picture u64 size in bytes, u32 width, u32 height (as shown, after its EXIF
+//   orientation), u32 length, the path, u32 length, the file name, u32 length, the modification time in
+//   local time as "YYYY-MM-DD-HHMMSS"
+//
+// Numbers are little-endian and unaligned, texts UTF-8.
+size_t glance_cam_scan_folder(const uint8_t *dir, size_t dir_len, uint32_t max_items, uint8_t *out, size_t out_len);
+// Decodes a picture file, turned upright, as tight, top-down sRGB RGBA8 with straight alpha for
+// ui.Window.upload_image. Sized as copy_thumb_rgba is: the longer side at most max_edge (clamped to
+// THUMB_EDGE_MIN..MAX), never scaled up, and max_edge * max_edge * 4 bytes always enough.
+// ERR_BUFFER_TOO_SMALL writes the size needed without decoding. ERR_INVALID for a path that can't be one,
+// ERR_FAILED for a file that is missing or not a picture; both write zeros.
+int32_t glance_cam_load_image_rgba(const uint8_t *path, size_t path_len, uint32_t max_edge, uint8_t *dst,
+                                   size_t dst_len, uint32_t *out_w, uint32_t *out_h);
+// Encodes a picture file, turned upright, as an sRGB PNG in full size. On OK writes a non-zero token and
+// the length: read it with copy_bytes, then call free_bytes once. No camera owns the token, so destroy
+// does not free it. Fails as load_image_rgba does, and also for sides over 16384.
+int32_t glance_cam_load_image_png(const uint8_t *path, size_t path_len, uint64_t *out_token, uint64_t *out_len);
 
 // ---- Sound ----
 

@@ -7,10 +7,16 @@ verify-renders/
 *.dSYM
 *.dmg
 *.zip
+__pycache__/
+*.pyc
 
 # Never commit: secrets and signing files
 .env*
 *.p12
+*.p8
+*.pem
+*.key
+*.pfx
 *.cer
 *.mobileprovision
 *.provisionprofile

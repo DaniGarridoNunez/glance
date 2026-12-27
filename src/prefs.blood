@@ -1,0 +1,54 @@
+/// What Glance remembers between runs: the folder for photos, when someone chose one.
+///
+/// A small text file of `key=value` lines. Everything goes through `std.sys.Fs` and `std.sys.Env`, so
+/// tests run it on `std.sys.MemFs`.
+namespace glance.prefs
+
+const SAVE_DIR: str = "save_dir="
+
+/// The preferences file of the user whose home folder is `home`; `.None` without one.
+pub fn prefs_path(home: str) -> Option<str> {
+    if !home.starts_with("/") { return .None }
+    .Some("${glance.storage.trim_slashes(home)}/Library/Application Support/Glance/prefs.txt")
+}
+
+pub fn resolve_prefs_path() -> Option<str> needs { std.sys.Env } { prefs_path(std.sys.Env.var("HOME") ?? "") }
+
+/// `path` as people write it, with `~` for the home folder `home`.
+pub fn display_path(path: str, home: str) -> str {
+    let base = glance.storage.trim_slashes(home)
+    if base.is_empty() || !path.starts_with(base) { return path.clone() }
+    let rest = path[base.len()..path.len()]
+    // Another folder can start with the same letters.
+    if rest.is_empty() || rest.starts_with("/") { "~$rest" } else { path.clone() }
+}
+
+/// Whether `dir` names a folder wherever Glance runs, and fits on one line of the file.
+fn is_storable(dir: str) -> bool {
+    dir.starts_with("/") && !dir.contains("\n") && !dir.contains("\r") && !dir.contains("\0")
+}
+
+/// The folder kept in the preferences file at `path`. `.None` when none was chosen, or the file is missing
+/// or damaged: Glance then uses the default. Does not look whether the folder still exists.
+pub fn load_save_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    for line in text.lines() {
+        if !line.starts_with(SAVE_DIR) { continue }
+        let dir = line[SAVE_DIR.len()..line.len()]
+        return if is_storable(dir) { .Some(dir.clone()) } else { .None }
+    }
+    .None
+}
+
+/// Keeps `save_dir` in the preferences file at `path`, making its folder if needed; `.None` forgets it. The
+/// file is replaced in one step, so it always holds the old choice or the new one. Fails with `.Invalid`,
+/// and changes nothing, for a `save_dir` that `load_save_dir` would not give back.
+pub fn store_save_dir(path: str, save_dir: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(dir) = save_dir else {
+        try { std.sys.Fs.remove(path)? } catch { e => { if !(e.kind is .NotFound) { fail e } } }
+        return
+    }
+    if !is_storable(dir) { fail std.sys.io_of(std.os.EINVAL, dir) }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("$SAVE_DIR$dir\n"))?
+}

@@ -95,7 +95,7 @@ pub struct Photo {
     pub height: u32
 }
 
-/// Tight, opaque RGBA8 rows for `ui.Window.upload_image`.
+/// Tight RGBA8 rows, with straight alpha, for `ui.Window.upload_image`.
 pub struct ThumbPixels {
     pub rgba: Vec<u8>
     pub width: u32
@@ -161,6 +161,18 @@ pub service CameraHost {
     fn copy_thumb_rgba(max_edge: u32) -> ThumbPixels fails { CameraError }
     /// Local time as `YYYY-MM-DD-HHMMSS`.
     fn local_timestamp() -> str
+
+    // The next three read files and need no open camera.
+
+    /// The pictures directly inside `dir`, newest first, at most `max_items` of them (clamped to
+    /// 1..=`SCAN_ITEMS_MAX`). Reads only headers. Empty when there are none or `dir` can't be read.
+    /// Leaves out hidden files, links, files that are no picture and files that are only in iCloud.
+    fn scan_folder(dir: str, max_items: u32) -> Vec<glance.CapturedPhoto>
+    /// The picture file at `path`, upright and scaled down to fit `max_edge` (clamped to
+    /// `THUMB_EDGE_MIN`..=`THUMB_EDGE_MAX`), never up.
+    fn load_image_rgba(path: str, max_edge: u32) -> ThumbPixels fails { CameraError }
+    /// The picture file at `path`, whatever its format, as an upright PNG in full size.
+    fn load_image_png(path: str) -> Vec<u8> fails { CameraError }
 
     /// Both return at once and are silent in demo mode. Muting is the caller's job.
     fn play_shutter_sound()
@@ -276,7 +288,7 @@ pub layer CameraHost.Live: CameraHost needs { CameraSys } {
         check(c, code)?
         let png = Vec.filled<u8>(len, 0)
         if CameraSys.copy_bytes(token, mut png.view_of_mut()) != len {
-            fail CameraError.System { message: "The photo could not be read." }
+            fail unreadable()
         }
         Photo { png, width: w, height: h }
     }
@@ -298,6 +310,32 @@ pub layer CameraHost.Live: CameraHost needs { CameraSys } {
         let out = Vec.filled<u8>(32, 0)
         let len = CameraSys.local_timestamp(mut out.view_of_mut())
         text_of(out, len)
+    }
+
+    fn scan_folder(dir: str, max_items: u32) -> Vec<glance.CapturedPhoto> { read_folder(dir, max_items) }
+    fn load_image_rgba(path: str, max_edge: u32) -> ThumbPixels fails { CameraError } {
+        let file = std.bytes.of_str(path)
+        let rgba: Vec<u8> = []
+        let (w, h): (u32, u32) = (0, 0)
+        let code = CameraSys.load_image_rgba(file, max_edge, mut rgba.view_of_mut(), mut w, mut h)
+        // Twice, because the file can be replaced in between.
+        for _ in 0..2 {
+            if code != ERR_BUFFER_TOO_SMALL { break }
+            rgba.resize_u8(rgba_len(w, h), 0)
+            code = CameraSys.load_image_rgba(file, max_edge, mut rgba.view_of_mut(), mut w, mut h)
+        }
+        if code != OK { fail unreadable() }
+        rgba.truncate(rgba_len(w, h))
+        ThumbPixels { rgba, width: w, height: h }
+    }
+    fn load_image_png(path: str) -> Vec<u8> fails { CameraError } {
+        let (token, len): (u64, u64) = (0, 0)
+        let code = CameraSys.load_image_png(std.bytes.of_str(path), mut token, mut len)
+        defer CameraSys.free_bytes(token)
+        if code != OK { fail unreadable() }
+        let png = Vec.filled<u8>(len, 0)
+        if CameraSys.copy_bytes(token, mut png.view_of_mut()) != len { fail unreadable() }
+        png
     }
 
     fn play_shutter_sound() { CameraSys.play_shutter_sound(handle(cam)) }
@@ -383,6 +421,43 @@ priv fn unpack_devices(packed: Vec<u8>) -> DeviceList {
     list
 }
 
+// About what 256 photos of Glance's own take, so that one scan does as a rule.
+priv const FOLDER_CAP: u64 = 65_536
+
+/// Copied until it fits: the folder can fill up between two calls.
+priv fn read_folder(dir: str, max_items: u32) -> Vec<glance.CapturedPhoto> needs { CameraSys } {
+    let folder = std.bytes.of_str(dir)
+    let out = Vec.filled<u8>(FOLDER_CAP, 0)
+    let len = CameraSys.scan_folder(folder, max_items, mut out.view_of_mut())
+    while len > out.len() {
+        out.resize_u8(len, 0)
+        len = CameraSys.scan_folder(folder, max_items, mut out.view_of_mut())
+    }
+    out.truncate(len)
+    unpack_photos(out)
+}
+
+/// Reads the layout that `native/camera_bridge.h` gives for `scan_folder`. Stops at a photo that is cut
+/// short.
+priv fn unpack_photos(packed: Vec<u8>) -> Vec<glance.CapturedPhoto> {
+    let at: u64 = 0
+    let photos: Vec<glance.CapturedPhoto> = []
+    for _ in 0..take_u32(packed, mut at) {
+        let low = take_u32(packed, mut at).to_u64()
+        let size_bytes = low | take_u32(packed, mut at).to_u64() << 32
+        let width = take_u32(packed, mut at)
+        let height = take_u32(packed, mut at)
+        let path = take_text(packed, mut at)
+        let file_name = take_text(packed, mut at)
+        let timestamp_label = take_text(packed, mut at)
+        if timestamp_label.is_empty() { break }
+        photos.push(glance.CapturedPhoto { path, file_name, width, height, size_bytes, timestamp_label })
+    }
+    photos
+}
+
+priv fn unreadable() -> CameraError { .System { message: "The photo could not be read." } }
+
 /// 0 past the end, as for a camera that is not open.
 priv fn take_u32(packed: Vec<u8>, mut at: u64) -> u32 {
     if packed.len() < at + 4 { return 0 }
@@ -436,7 +511,12 @@ pub struct FakeCamera {
     /// Waiting for `drain_wake`.
     pub events: CameraEvents = CameraEvents {}
     pub timestamp: str = "2026-01-02-030405"
-    /// Every call that changes something, oldest first, as `name` or `name argument`.
+    /// The picture files there are, in any folder, newest first. Each is one plain colour, `file_colour`
+    /// of its path.
+    pub files: Vec<glance.CapturedPhoto> = []
+    /// What `load_image_rgba` and `load_image_png` fail with, until cleared.
+    pub load_error: Option<CameraError> = .None
+    /// Every call that changes something or loads a file, oldest first, as `name` or `name argument`.
     pub calls: Vec<str> = []
 }
 
@@ -614,11 +694,8 @@ priv fn FakeCamera.do_thumb(f: FakeCamera, max_edge: u32) -> ThumbPixels fails {
     let (w, h) = f.dims()
     let source = if f.photo is .Some(shot) { shot.clone() } else { image.Image { w, h, pixels: f.picture(w, h) } }
     if source.w == 0 { fail CameraError.NoFrame }
-    let edge = std.num.clamp<u32>(max_edge, 16, THUMB_EDGE_MAX)
-    let longer = std.num.max<u32>(source.w, source.h)
-    if longer <= edge { return ThumbPixels { width: source.w, height: source.h, rgba: source.pixels.clone() } }
-    let width = std.num.max<u32>((source.w * edge + longer / 2) / longer, 1)
-    let height = std.num.max<u32>((source.h * edge + longer / 2) / longer, 1)
+    let (width, height) = fit_edge(source.w, source.h, max_edge)
+    if width == source.w && height == source.h { return ThumbPixels { width, height, rgba: source.pixels.clone() } }
     let rgba = Vec.with_capacity<u8>(rgba_len(width, height))
     for y in 0..height {
         for x in 0..width {
@@ -627,6 +704,62 @@ priv fn FakeCamera.do_thumb(f: FakeCamera, max_edge: u32) -> ThumbPixels fails {
         }
     }
     ThumbPixels { rgba, width, height }
+}
+
+/// `w` x `h` shrunk until the longer side is at most `max_edge`, as the bridge does it.
+priv fn fit_edge(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    let edge = std.num.clamp<u32>(max_edge, THUMB_EDGE_MIN, THUMB_EDGE_MAX).to_u64()
+    let longer = std.num.max<u32>(w, h).to_u64()
+    if longer <= edge { return (w, h) }
+    (shrink(w, edge, longer), shrink(h, edge, longer))
+}
+
+priv fn shrink(side: u32, edge: u64, longer: u64) -> u32 {
+    std.num.max<u64>((side.to_u64() * edge + longer / 2) / longer, 1).to_u32()
+}
+
+/// The one opaque colour of a fake picture file. Different for paths of the same length that differ in
+/// one place.
+priv fn file_colour(path: str) -> [u8; 4] {
+    let sum: u64 = 0
+    for byte in std.bytes.of_str(path) { sum = (sum * 31 + byte.to_u64()) % 0xFF_FFFD }
+    [(sum >> 16).to_u8(), (sum >> 8 & 255).to_u8(), (sum & 255).to_u8(), 255]
+}
+
+/// The picture in the file at `path`, scaled down to fit `max_edge` when there is one.
+priv fn FakeCamera.do_load(f: FakeCamera, path: str, max_edge: Option<u32>) -> image.Image fails { CameraError } {
+    if f.load_error is .Some(e) { fail e.clone() }
+    for file in f.files {
+        if file.path != path { continue }
+        let (w, h) = if max_edge is .Some(edge) { fit_edge(file.width, file.height, edge) } else { (file.width, file.height) }
+        let colour = file_colour(path)
+        let pixels = Vec.with_capacity<u8>(rgba_len(w, h))
+        for _ in 0..w.to_u64() * h.to_u64() { for part in colour { pixels.push(part) } }
+        return image.Image { w, h, pixels }
+    }
+    fail unreadable()
+}
+
+priv fn FakeCamera.do_load_png(mut f: FakeCamera, path: str) -> Vec<u8> fails { CameraError } {
+    f.calls.push("load_image_png $path")
+    let picture = f.do_load(path, .None)?
+    try { image.png_encode(picture)? } catch { _ => fail unreadable() }
+}
+
+priv fn FakeCamera.do_load_rgba(mut f: FakeCamera, path: str, max_edge: u32) -> ThumbPixels fails { CameraError } {
+    f.calls.push("load_image_rgba $path")
+    let picture = f.do_load(path, .Some(max_edge))?
+    ThumbPixels { width: picture.w, height: picture.h, rgba: picture.pixels.clone() }
+}
+
+priv fn FakeCamera.do_scan(f: FakeCamera, dir: str, max_items: u32) -> Vec<glance.CapturedPhoto> {
+    let most = std.num.clamp<u32>(max_items, 1, SCAN_ITEMS_MAX).to_u64()
+    let found: Vec<glance.CapturedPhoto> = []
+    for file in f.files {
+        if found.len() == most { break }
+        if file.path == std.path.join(dir, file.file_name) { found.push(file.clone()) }
+    }
+    found
 }
 
 priv fn FakeCamera.do_render(mut f: FakeCamera, w: u32, h: u32, t_ns: u64) fails { CameraError } {
@@ -713,6 +846,14 @@ pub layer CameraHost.Fake: CameraHost, CameraFake {
         fake.with_mutex<FakeCamera, Result<ThumbPixels, CameraError>>({ mut f => try f.do_thumb(max_edge) })?
     }
     fn local_timestamp() -> str { fake.with_mutex({ mut f => f.timestamp.clone() }) }
+
+    fn scan_folder(dir: str, max_items: u32) -> Vec<glance.CapturedPhoto> { fake.with_mutex({ mut f => f.do_scan(dir, max_items) }) }
+    fn load_image_rgba(path: str, max_edge: u32) -> ThumbPixels fails { CameraError } {
+        fake.with_mutex<FakeCamera, Result<ThumbPixels, CameraError>>({ mut f => try f.do_load_rgba(path, max_edge) })?
+    }
+    fn load_image_png(path: str) -> Vec<u8> fails { CameraError } {
+        fake.with_mutex<FakeCamera, Result<Vec<u8>, CameraError>>({ mut f => try f.do_load_png(path) })?
+    }
 
     fn play_shutter_sound() { fake.with_mutex({ mut f => f.calls.push("play_shutter_sound") }) }
     fn play_tick_sound() { fake.with_mutex({ mut f => f.calls.push("play_tick_sound") }) }
