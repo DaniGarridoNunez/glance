@@ -1,0 +1,7 @@
+dist/
+build/
+.blood/
+*.o
+*.dSYM
+.DS_Store
+verify-renders/

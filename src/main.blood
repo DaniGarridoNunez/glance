@@ -1,0 +1,4 @@
+/// Glance's entry point. A placeholder until the window loop lands.
+namespace glance
+
+pub fn main() -> u8 { 0 }

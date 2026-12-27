@@ -1,0 +1,104 @@
+namespace glance
+
+fn live_state() -> AppState {
+    AppState { status: .Live, feed_w: 1280, feed_h: 720, ..AppState.new(100 * NS_PER_SEC) }
+}
+
+fn draw_shutter(_s: AppState, mut v: ui.View<Msg>) { v.button("shutter", "Shoot", .Shutter) }
+
+test "custom timers stay within 1 to 60 seconds" {
+    assert TimerPreset.Custom { secs: 0 }.secs() == 1
+    assert TimerPreset.Custom { secs: 42 }.label() == "42s"
+    assert TimerPreset.Custom { secs: 600 }.secs() == 60
+    assert TimerPreset.Off.secs() == 0
+    assert TimerPreset.Off.label() == "Off"
+}
+
+test "a countdown shows 3, 2, 1 and is due at 0" {
+    let c = Countdown.new(3, 10 * NS_PER_SEC)
+    assert c.seconds_left(10 * NS_PER_SEC) == 3
+    assert c.seconds_left(10 * NS_PER_SEC + 1) == 3
+    assert c.seconds_left(11 * NS_PER_SEC) == 2
+    assert c.progress(10 * NS_PER_SEC) == 0.0
+    assert !c.is_due(13 * NS_PER_SEC - 1)
+    assert c.seconds_left(13 * NS_PER_SEC - 1) == 1
+    assert c.is_due(13 * NS_PER_SEC)
+    assert c.progress(99 * NS_PER_SEC) == 1.0
+    assert c.seconds_left(0) == 3
+}
+
+test "cycling returns to the start" {
+    let r = RingLight.Off
+    for _i in 0..4 { r = r.next() }
+    assert r == .Off
+    let g = FramingGuide.Off
+    for _i in 0..3 { g = g.next() }
+    assert g == .Off
+    assert AspectMode.Fill.toggled().toggled() == .Fill
+}
+
+test "fill covers the view and fit stays inside it" {
+    let (fw, fh) = AspectMode.Fill.feed_size(1600, 800, 400.0, 400.0)
+    assert fw == 800.0 && fh == 400.0
+    let (tw, th) = AspectMode.Fit.feed_size(1600, 800, 400.0, 400.0)
+    assert tw == 400.0 && th == 200.0
+    assert AspectMode.Fill.feed_size(0, 0, 400.0, 400.0).0 == 0.0
+}
+
+test "zoom is clamped and never NaN" {
+    assert clamp_zoom(0.2) == ZOOM_MIN
+    assert clamp_zoom(9.0) == ZOOM_MAX
+    assert clamp_zoom(1.5) == 1.5
+    let zero: f32 = 0.0
+    assert clamp_zoom(zero / zero) == ZOOM_MIN
+}
+
+test "the HUD hides after 2.5 still seconds unless something holds it" {
+    let s = live_state()
+    assert s.hud_visible()
+    s.now_ns += HUD_IDLE_NS
+    assert !s.hud_visible()
+    s.popover = .Timer
+    assert s.hud_visible()
+    s.popover = .None
+    s.frozen = true
+    assert s.hud_visible()
+    s.frozen = false
+    s.status = .Error { message: "gone" }
+    assert s.hud_visible()
+}
+
+test "the flash fades to nothing" {
+    let s = live_state()
+    assert s.flash_opacity() == 0.0
+    s.flash_started_ns = .Some(s.now_ns)
+    assert s.flash_opacity() == 1.0
+    assert s.is_animating()
+    s.now_ns += FLASH_NS
+    assert s.flash_opacity() == 0.0
+}
+
+test "the shutter needs a live picture and no photo in progress" {
+    let s = live_state()
+    assert s.can_shoot()
+    s.capturing = true
+    assert !s.can_shoot()
+    s.capturing = false
+    s.countdown = .Some(Countdown.new(3, s.now_ns))
+    assert !s.can_shoot()
+    assert !AppState.new(0).can_shoot()
+}
+
+test "Msg and AppState drive a ui.Scene" {
+    let s = live_state()
+    let w = ui.Scene.open<Msg>(64, WINDOW_W, WINDOW_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_shutter)
+    w.input_with(mut s, .Activate { id: ui.key("shutter") }, draw_shutter) { mut s, move msg, move cmds =>
+        if msg is .Shutter { s.effects.push(.CapturePhoto) }
+        move cmds
+    }
+    let work = std.mem.take(mut s.effects)
+    assert work.len() == 1 && work[0] == .CapturePhoto
+    assert s.effects.is_empty()
+}

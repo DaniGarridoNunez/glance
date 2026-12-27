@@ -1,0 +1,434 @@
+/// FROZEN: Glance's domain model. Pure data and pure helpers: no host calls, clocks or files.
+///
+/// How the pieces meet, so each can be written alone:
+///
+/// - `glance.reducer.update(mut s: glance.AppState, move msg: glance.Msg)` is the only code that
+///   changes `AppState`. It never touches the host; it pushes `SideEffect`s onto `s.effects`.
+/// - `glance.view.draw(s: glance.AppState, mut v: ui.View<glance.Msg>)` only reads.
+/// - `glance.main` owns the window and camera. Each turn it polls, sends `.Tick` and any camera
+///   messages, then takes `s.effects` and performs them in order, reporting back with messages.
+///
+/// All `*_ns` values are `ui.WindowHost.now_ns()`. `s.now_ns` is the last `.Tick`, so `update` and
+/// `draw` agree on the time.
+namespace glance
+
+pub const NS_PER_SEC: u64 = 1_000_000_000
+pub const NS_PER_MS: u64 = 1_000_000
+
+/// The studio backdrop, sRGB.
+pub const BACKDROP_RGB: u32 = 0x0B0C0E
+/// Glance's own limit on `Style.frost` nodes in a frame. The Mac renderer drops any past 8.
+pub const MAX_FROSTED_NODES: u64 = 6
+/// The `ui.ExternalSlot` that holds the live picture.
+pub const FEED_SLOT: u32 = 1
+
+pub const WINDOW_W: f32 = 960.0
+pub const WINDOW_H: f32 = 640.0
+pub const WINDOW_MIN_W: f32 = 480.0
+pub const WINDOW_MIN_H: f32 = 360.0
+
+pub const HUD_IDLE_NS: u64 = 2_500_000_000
+pub const FLASH_NS: u64 = 220_000_000
+pub const TOAST_NS: u64 = 1_800_000_000
+
+pub const ZOOM_MIN: f32 = 1.0
+pub const ZOOM_MAX: f32 = 2.5
+pub const ZOOM_STEP: f32 = 0.1
+pub const ZOOM_PRESETS: [f32; 3] = [1.0, 1.5, 2.0]
+
+pub const CUSTOM_TIMER_MIN_SECS: u32 = 1
+pub const CUSTOM_TIMER_MAX_SECS: u32 = 60
+pub const CUSTOM_TIMER_DEFAULT_SECS: u32 = 15
+
+/// The longer side, in pixels, of the photo texture shown in the preview sheet and thumbnail.
+pub const PREVIEW_EDGE_PX: u32 = 1024
+
+// ---- Timer ----
+
+/// `.Off` takes the photo at once.
+@derive(Copy, Eq, Show)
+pub enum TimerPreset { Off, Sec3, Sec5, Sec7, Sec10, Custom { secs: u32 } }
+
+pub fn clamp_custom_secs(secs: u32) -> u32 {
+    if secs < CUSTOM_TIMER_MIN_SECS { return CUSTOM_TIMER_MIN_SECS }
+    if secs > CUSTOM_TIMER_MAX_SECS { return CUSTOM_TIMER_MAX_SECS }
+    secs
+}
+
+pub fn TimerPreset.secs(t: TimerPreset) -> u32 {
+    match t {
+        .Off => 0
+        .Sec3 => 3
+        .Sec5 => 5
+        .Sec7 => 7
+        .Sec10 => 10
+        .Custom(secs) => clamp_custom_secs(secs)
+    }
+}
+
+/// "Off", or the length as "3s".
+pub fn TimerPreset.label(t: TimerPreset) -> str {
+    if t is .Off { "Off" } else { "${t.secs()}s" }
+}
+
+/// The custom timer's editor. `text` is exactly what the field shows, valid or not; `secs` is the
+/// last valid value, which the stepper moves and a commit falls back to.
+@derive(Eq, Show)
+pub struct TimerDraft {
+    pub editing: bool = false
+    pub text: str = "15"
+    pub secs: u32 = CUSTOM_TIMER_DEFAULT_SECS
+}
+
+/// A running countdown; `AppState.countdown` is `.None` when there is none. It can always be
+/// cancelled with `.CancelCountdown`.
+@derive(Copy, Eq, Show)
+pub struct Countdown {
+    pub started_ns: u64
+    pub total_ns: u64
+    /// The `seconds_left` last announced with a tick, so each second ticks once.
+    pub last_tick_sec: u64
+}
+
+pub fn Countdown.new(secs: u32, now_ns: u64) -> Countdown {
+    Countdown { started_ns: now_ns, total_ns: secs.to_u64() * NS_PER_SEC, last_tick_sec: 0 }
+}
+
+/// 0 when `started_ns` is still ahead.
+pub fn elapsed_ns(started_ns: u64, now_ns: u64) -> u64 { now_ns.saturating_sub(started_ns) }
+
+pub fn Countdown.remaining_ns(c: Countdown, now_ns: u64) -> u64 {
+    c.total_ns.saturating_sub(elapsed_ns(c.started_ns, now_ns))
+}
+
+/// 0 at the start, 1 when the photo is due.
+pub fn Countdown.progress(c: Countdown, now_ns: u64) -> f32 {
+    if c.total_ns == 0 { return 1.0 }
+    1.0 - (c.remaining_ns(now_ns).to_f64() / c.total_ns.to_f64()).to_f32()
+}
+
+/// The number to show: 3, 2, 1, then 0 when the photo is due.
+pub fn Countdown.seconds_left(c: Countdown, now_ns: u64) -> u64 {
+    (c.remaining_ns(now_ns) + NS_PER_SEC - 1) / NS_PER_SEC
+}
+
+pub fn Countdown.is_due(c: Countdown, now_ns: u64) -> bool { c.remaining_ns(now_ns) == 0 }
+
+// ---- Picture options ----
+
+@derive(Copy, Eq, Show)
+pub enum RingLight { Off, Neutral, Warm, Cool }
+
+pub fn RingLight.next(r: RingLight) -> RingLight {
+    match r { .Off => .Neutral, .Neutral => .Warm, .Warm => .Cool, .Cool => .Off }
+}
+
+/// The light's sRGB colour, or `.None` when off.
+pub fn RingLight.rgb(r: RingLight) -> Option<u32> {
+    match r { .Off => .None, .Neutral => .Some(0xFFFFFF), .Warm => .Some(0xFFD9A8), .Cool => .Some(0xD6E6FF) }
+}
+
+pub fn RingLight.label(r: RingLight) -> str {
+    match r { .Off => "Off", .Neutral => "Neutral", .Warm => "Warm", .Cool => "Cool" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FramingGuide { Off, Thirds, EyeLine }
+
+pub fn FramingGuide.next(g: FramingGuide) -> FramingGuide {
+    match g { .Off => .Thirds, .Thirds => .EyeLine, .EyeLine => .Off }
+}
+
+pub fn FramingGuide.label(g: FramingGuide) -> str {
+    match g { .Off => "Off", .Thirds => "Thirds", .EyeLine => "Eye line" }
+}
+
+/// `.Fill` covers the window and crops; `.Fit` shows the whole picture with bars. Screen only:
+/// a saved photo is always the whole mirrored and zoomed picture.
+@derive(Copy, Eq, Show)
+pub enum AspectMode { Fill, Fit }
+
+pub fn AspectMode.toggled(a: AspectMode) -> AspectMode { if a is .Fill { .Fit } else { .Fill } }
+
+/// The size at which to draw a `src_w` x `src_h` picture in a `view_w` x `view_h` area. Centre it:
+/// `ui.View.image` stretches to the size it is given and cannot fit or crop.
+pub fn AspectMode.feed_size(a: AspectMode, src_w: u32, src_h: u32, view_w: f32, view_h: f32) -> (f32, f32) {
+    if src_w == 0 || src_h == 0 || !(view_w > 0.0) || !(view_h > 0.0) { return (0.0, 0.0) }
+    let w = src_w.to_f32()
+    let h = src_h.to_f32()
+    let kx = view_w / w
+    let ky = view_h / h
+    let k = match a {
+        .Fill => if kx > ky { kx } else { ky }
+        .Fit => if kx < ky { kx } else { ky }
+    }
+    (w * k, h * k)
+}
+
+/// NaN gives `ZOOM_MIN`.
+pub fn clamp_zoom(z: f32) -> f32 {
+    if !(z > ZOOM_MIN) { return ZOOM_MIN }
+    if z > ZOOM_MAX { ZOOM_MAX } else { z }
+}
+
+// ---- Camera ----
+
+@derive(Eq, Show)
+pub enum CameraStatus {
+    Starting
+    Live
+    PermissionDenied
+    PermissionRestricted
+    NoCamera
+    Disconnected
+    Error { message: str }
+}
+
+pub fn CameraStatus.is_live(c: CameraStatus) -> bool { c is .Live }
+
+@derive(Eq, Show)
+pub struct CameraDevice {
+    pub id: str
+    pub name: str
+}
+
+// ---- Photos ----
+
+/// A photo already on disk.
+@derive(Eq, Show)
+pub struct CapturedPhoto {
+    pub path: str
+    pub file_name: str
+    pub width: u32
+    pub height: u32
+    pub size_bytes: u64
+    /// Local time, for display.
+    pub timestamp_label: str
+}
+
+/// The last photo's texture. `glance.main` owns it: it calls `Window.release_image` before replacing
+/// or dropping it. Draw it with `ui.ImageId { raw: image }`.
+@derive(Copy, Eq, Show)
+pub struct Thumb {
+    pub image: u32
+    pub width: u32
+    pub height: u32
+}
+
+// ---- Interface state ----
+
+@derive(Copy, Eq, Show)
+pub enum Popover { None, Timer, Camera, Tools }
+
+@derive(Copy, Eq, Show)
+pub enum ToastKind { Info, Success, Failure }
+
+@derive(Eq, Show)
+pub struct Toast {
+    pub message: str
+    pub kind: ToastKind = .Info
+    pub started_ns: u64
+    pub duration_ns: u64 = TOAST_NS
+}
+
+pub fn Toast.is_expired(t: Toast, now_ns: u64) -> bool { elapsed_ns(t.started_ns, now_ns) >= t.duration_ns }
+
+pub struct AppState {
+    pub now_ns: u64 = 0
+
+    // Camera, as last reported by `glance.main`.
+    pub status: CameraStatus = .Starting
+    pub devices: Vec<CameraDevice> = []
+    pub active_device: Option<u32> = .None
+    /// The size of the picture in `FEED_SLOT`; 0 x 0 until the first upload.
+    pub feed_w: u32 = 0
+    pub feed_h: u32 = 0
+
+    // Picture.
+    /// true: natural mirror. false: True View, as others see you. Photos match the screen.
+    pub mirrored: bool = true
+    pub frozen: bool = false
+    pub zoom: f32 = ZOOM_MIN
+    pub aspect: AspectMode = .Fill
+    pub guide: FramingGuide = .Off
+    pub ring_light: RingLight = .Off
+
+    // Window and sound.
+    pub pinned: bool = false
+    pub hidden_from_share: bool = false
+    pub muted: bool = false
+
+    // Taking a photo.
+    pub timer: TimerPreset = .Off
+    pub timer_draft: TimerDraft = TimerDraft {}
+    pub countdown: Option<Countdown> = .None
+    /// From `.CapturePhoto` until `.PhotoSaved` or `.PhotoFailed`; the shutter ignores presses.
+    pub capturing: bool = false
+    pub flash_started_ns: Option<u64> = .None
+
+    // The last photo.
+    pub last_photo: Option<CapturedPhoto> = .None
+    pub thumb: Option<Thumb> = .None
+    pub preview_open: bool = false
+
+    // Interface.
+    pub popover: Popover = .None
+    pub shortcuts_open: bool = false
+    pub toast: Option<Toast> = .None
+    pub last_activity_ns: u64 = 0
+
+    /// Work for `glance.main`, oldest first.
+    pub effects: Vec<SideEffect> = []
+}
+
+pub fn AppState.new(now_ns: u64) -> AppState { AppState { now_ns, last_activity_ns: now_ns } }
+
+/// The flash overlay's opacity: 1 at the shutter, easing out to 0 after `FLASH_NS`.
+pub fn AppState.flash_opacity(s: AppState) -> f32 {
+    let .Some(started) = s.flash_started_ns else { return 0.0 }
+    let gone = elapsed_ns(started, s.now_ns)
+    if gone >= FLASH_NS { return 0.0 }
+    let left = 1.0 - (gone.to_f64() / FLASH_NS.to_f64()).to_f32()
+    left * left
+}
+
+/// Whether something on screen needs the HUD to stay up.
+pub fn AppState.holds_hud(s: AppState) -> bool {
+    !(s.popover is .None) || s.countdown.is_some() || s.frozen || s.preview_open || s.shortcuts_open || !s.status.is_live()
+}
+
+pub fn AppState.hud_visible(s: AppState) -> bool {
+    s.holds_hud() || elapsed_ns(s.last_activity_ns, s.now_ns) < HUD_IDLE_NS
+}
+
+/// Whether the shutter can start a photo or a countdown now. A frozen picture can be saved.
+pub fn AppState.can_shoot(s: AppState) -> bool {
+    s.status.is_live() && !s.capturing && s.countdown.is_none() && s.feed_w > 0 && !s.preview_open
+}
+
+/// Whether the picture changes with time alone, so `glance.main` must redraw every frame.
+pub fn AppState.is_animating(s: AppState) -> bool { s.countdown.is_some() || s.flash_started_ns.is_some() }
+
+// ---- Messages ----
+
+/// Everything that can happen. The comment gives the shortcut, if any; `glance.view` binds them.
+pub enum Msg {
+    /// Sent every turn. Fires countdown ticks and the due photo, and expires the flash and toast.
+    Tick { now_ns: u64 }
+    /// The pointer moved or a key was pressed: shows the HUD.
+    Activity
+
+    // Taking a photo.
+    /// Space or Return. Cancels a running countdown; otherwise starts the timer, or shoots if off.
+    Shutter
+    CancelCountdown
+    SetTimer { preset: TimerPreset }
+    EditCustomTimer
+    /// The field's new text, kept as typed.
+    CustomTimerText { text: str }
+    /// + and - in the custom timer.
+    CustomTimerStep { delta: i32 }
+    /// Uses the draft, clamped to 1..=60, as the timer.
+    CommitCustomTimer
+    CancelCustomTimer
+
+    // Picture.
+    /// M
+    ToggleMirror
+    /// F
+    ToggleFreeze
+    /// L
+    CycleRingLight
+    SetRingLight { light: RingLight }
+    /// G
+    CycleGuide
+    SetGuide { guide: FramingGuide }
+    /// A
+    ToggleAspect
+    SetZoom { zoom: f32 }
+    /// + and -, as multiples of `ZOOM_STEP`.
+    ZoomStep { steps: i32 }
+
+    // Window and sound.
+    /// P
+    TogglePin
+    /// H
+    ToggleHideFromShare
+    /// S
+    ToggleMute
+
+    // Cameras.
+    /// C
+    NextCamera
+    SelectCamera { index: u32 }
+    RefreshCameras
+    /// Tries the camera again after an error or a disconnect.
+    RetryCamera
+    OpenPrivacySettings
+
+    // Interface.
+    /// Opens a popover, or closes it if it is already open.
+    TogglePopover { popover: Popover }
+    ClosePopover
+    /// ?
+    ToggleShortcuts
+    /// Escape. Closes one thing: shortcuts, preview, popover, countdown, then freeze.
+    Escape
+
+    // The last photo.
+    OpenPreview
+    /// Done.
+    ClosePreview
+    CopyPhoto
+    RevealPhoto
+    SavePhotoAs
+    DeletePhoto
+
+    // Reports from `glance.main`.
+    CameraStatusChanged { status: CameraStatus }
+    DevicesChanged { devices: Vec<CameraDevice>, active: Option<u32> }
+    /// New pixels are in `FEED_SLOT`.
+    FeedUploaded { width: u32, height: u32 }
+    /// The photo is on disk. Opens the preview.
+    PhotoSaved { photo: CapturedPhoto, thumb: Option<Thumb> }
+    PhotoFailed { message: str }
+    /// The file is gone and its texture released.
+    PhotoDeleted
+    ShowToast { message: str, kind: ToastKind }
+
+    Quit
+}
+
+/// Work the reducer asks `glance.main` to do.
+@derive(Eq, Show)
+pub enum SideEffect {
+    SetMirrored { on: bool }
+    SetFrozen { on: bool }
+    SetZoom { zoom: f32 }
+    SetPinned { on: bool }
+    SetHiddenFromShare { on: bool }
+
+    SelectCamera { index: u32 }
+    RefreshCameras
+    /// Ask for permission if macOS never has, then start; report through `.CameraStatusChanged`.
+    RetryCamera
+    OpenPrivacySettings
+
+    /// Encode, write and upload the thumbnail; answer `.PhotoSaved` or `.PhotoFailed`.
+    CapturePhoto
+    /// Never pushed while muted.
+    PlayShutter
+    /// Never pushed while muted.
+    PlayTick
+    /// A `ui.HAPTIC_*` value.
+    Haptic { kind: u32 }
+
+    CopyPhoto { path: str }
+    RevealPhoto { path: str }
+    /// Ask where, then copy the file there.
+    SavePhotoAs { path: str, file_name: str }
+    /// Delete the file and release its texture; answer `.PhotoDeleted`.
+    DeletePhoto { path: str }
+
+    Quit
+}
