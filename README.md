@@ -4,11 +4,14 @@ A minimalist camera and mirror for the Mac. Open it, check how you look, take a 
 app written in Blood, drawn with Metal, with a small Objective-C bridge to
 AVFoundation.
 
+https://github.com/user-attachments/assets/a4d45c50-ceff-410e-9c3a-5c49e64c3f46
+
 ![Glance mirror view](docs/screenshots/hero-mirror.png)
 
 ## Install
 
-Open `Glance.dmg`, drag Glance to Applications and open it. macOS asks for the camera the first time.
+Download [Glance.dmg](https://github.com/DaniGarridoNunez/glance/releases/latest/download/Glance.dmg), open it, drag
+Glance to Applications and open it. macOS asks for the camera the first time.
 You need macOS 15 or newer on a Mac with Apple silicon.
 
 ## Privacy
