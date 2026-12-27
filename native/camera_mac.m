@@ -62,6 +62,20 @@ static void append_le(NSMutableData *data, uint32_t value) {
     [data appendBytes:&little length:sizeof little];
 }
 
+static void append_le64(NSMutableData *data, uint64_t value) {
+    const uint64_t little = CFSwapInt64HostToLittle(value);
+    [data appendBytes:&little length:sizeof little];
+}
+
+// 64-bit FNV-1a, going on from `hash`.
+static const uint64_t kHashStart = 0xCBF29CE484222325;
+
+static uint64_t hash_bytes(uint64_t hash, const void *bytes, size_t len) {
+    const uint8_t *at = bytes;
+    for (size_t i = 0; i < len; i++) hash = (hash ^ at[i]) * 0x100000001B3;
+    return hash;
+}
+
 // Nil when it is not UTF-8.
 static NSString *text_from(const uint8_t *utf8, size_t len) {
     if (!utf8) return nil;
@@ -1952,9 +1966,11 @@ static CGAffineTransform upright(uint32_t orientation, CGFloat w, CGFloat h) {
 @interface GlanceFile : NSObject {
 @public
     NSString *name;
-    struct timespec changed;
+    struct timespec changed;        // Its contents.
+    struct timespec status_changed; // Also its name or anything else about it; nobody can set this one back.
     uint64_t size;
     ino_t inode;
+    dev_t disk;
     uint32_t w, h; // As shown; 0 x 0 when it does not read as a picture.
 }
 @end
@@ -1969,7 +1985,19 @@ static CGAffineTransform upright(uint32_t orientation, CGFloat w, CGFloat h) {
 
 // Whether `other`, of the same name, is the same file with nothing written to it since.
 - (bool)isUnchanged:(GlanceFile *)other {
-    return inode == other->inode && size == other->size && changed.tv_sec == other->changed.tv_sec && changed.tv_nsec == other->changed.tv_nsec;
+    return disk == other->disk && inode == other->inode && size == other->size && changed.tv_sec == other->changed.tv_sec &&
+           changed.tv_nsec == other->changed.tv_nsec && status_changed.tv_sec == other->status_changed.tv_sec &&
+           status_changed.tv_nsec == other->status_changed.tv_nsec;
+}
+
+// All that isUnchanged compares, as one number. Never 0.
+- (uint64_t)revision {
+    const uint64_t parts[] = {
+        (uint64_t)disk, (uint64_t)inode, size, (uint64_t)changed.tv_sec, (uint64_t)changed.tv_nsec,
+        (uint64_t)status_changed.tv_sec, (uint64_t)status_changed.tv_nsec,
+    };
+    const uint64_t hash = hash_bytes(kHashStart, parts, sizeof parts);
+    return hash ? hash : 1;
 }
 
 @end
@@ -1986,8 +2014,10 @@ static NSArray<GlanceFile *> *files_named_like_pictures(NSString *folder) {
         GlanceFile *file = [[GlanceFile alloc] init];
         file->name = name;
         file->changed = info.st_mtimespec;
+        file->status_changed = info.st_ctimespec;
         file->size = info.st_size > 0 ? (uint64_t)info.st_size : 0;
         file->inode = info.st_ino;
+        file->disk = info.st_dev;
         [files addObject:file];
     }
     return files;
@@ -2053,8 +2083,8 @@ static void append_text(NSMutableData *data, NSString *text) {
 static void append_file(NSMutableData *data, GlanceFile *file, NSString *folder) {
     char stamp[32];
     if (format_stamp(file->changed.tv_sec, stamp, sizeof stamp) == 0) strlcpy(stamp, "unknown", sizeof stamp);
-    append_le(data, (uint32_t)(file->size & UINT32_MAX));
-    append_le(data, (uint32_t)(file->size >> 32));
+    append_le64(data, file->size);
+    append_le64(data, [file revision]);
     append_le(data, file->w);
     append_le(data, file->h);
     append_text(data, [folder stringByAppendingString:file->name]);
@@ -2062,9 +2092,25 @@ static void append_file(NSMutableData *data, GlanceFile *file, NSString *folder)
     append_text(data, @(stamp));
 }
 
+// The revision of the list `pictures`: 0 when it is empty, and never otherwise.
+static uint64_t folder_revision(NSArray<GlanceFile *> *pictures) {
+    if (pictures.count == 0) return 0;
+    uint64_t hash = kHashStart;
+    for (GlanceFile *file in pictures) {
+        NSData *name = [file->name dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+        // The length keeps the end of a name apart from what follows it.
+        const uint64_t len = name.length, revision = [file revision];
+        hash = hash_bytes(hash, &len, sizeof len);
+        hash = hash_bytes(hash, name.bytes, name.length);
+        hash = hash_bytes(hash, &revision, sizeof revision);
+    }
+    return hash ? hash : 1;
+}
+
 size_t glance_cam_scan_folder(const uint8_t *dir, size_t dir_len, uint32_t offset, uint32_t limit,
-                              uint32_t *out_total, uint8_t *out, size_t out_len) {
+                              uint32_t *out_total, uint64_t *out_folder_rev, uint8_t *out, size_t out_len) {
     put_u32(out_total, 0);
+    put_u64(out_folder_rev, 0);
     @autoreleasepool {
         NSString *folder = path_from(dir, dir_len);
         if (!folder) return 0;
@@ -2074,6 +2120,7 @@ size_t glance_cam_scan_folder(const uint8_t *dir, size_t dir_len, uint32_t offse
         NSArray<GlanceFile *> *pictures = picture_files(folder);
         const uint32_t total = (uint32_t)MIN(pictures.count, UINT32_MAX);
         put_u32(out_total, total);
+        put_u64(out_folder_rev, folder_revision(pictures));
         if (offset >= total || limit == 0) return 0;
         const uint32_t count = MIN(limit, total - offset);
         NSMutableData *page = [NSMutableData data];

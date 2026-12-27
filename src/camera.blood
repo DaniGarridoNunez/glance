@@ -100,6 +100,8 @@ pub struct Photo {
 pub struct FolderPage {
     pub photos: Vec<glance.CapturedPhoto> = []
     pub total: u64 = 0
+    /// The same for two pages only when all the pictures in the folder are, and their order. 0 when there are none.
+    pub folder_rev: u64 = 0
 }
 
 /// Tight RGBA8 rows, with straight alpha, for `ui.Window.upload_image`.
@@ -436,13 +438,14 @@ priv fn read_folder(dir: str, offset: u32, limit: u32) -> FolderPage needs { Cam
     let folder = std.bytes.of_str(dir)
     let out = Vec.filled<u8>(FOLDER_CAP, 0)
     let total: u32 = 0
-    let len = CameraSys.scan_folder(folder, offset, limit, mut total, mut out.view_of_mut())
+    let folder_rev: u64 = 0
+    let len = CameraSys.scan_folder(folder, offset, limit, mut total, mut folder_rev, mut out.view_of_mut())
     while len > out.len() {
         out.resize_u8(len, 0)
-        len = CameraSys.scan_folder(folder, offset, limit, mut total, mut out.view_of_mut())
+        len = CameraSys.scan_folder(folder, offset, limit, mut total, mut folder_rev, mut out.view_of_mut())
     }
     out.truncate(len)
-    FolderPage { photos: unpack_photos(out), total: total.to_u64() }
+    FolderPage { photos: unpack_photos(out), total: total.to_u64(), folder_rev }
 }
 
 /// Reads the layout that `native/camera_bridge.h` gives for `scan_folder`. Stops at a photo that is cut
@@ -451,15 +454,15 @@ priv fn unpack_photos(packed: Vec<u8>) -> Vec<glance.CapturedPhoto> {
     let at: u64 = 0
     let photos: Vec<glance.CapturedPhoto> = []
     for _ in 0..take_u32(packed, mut at) {
-        let low = take_u32(packed, mut at).to_u64()
-        let size_bytes = low | take_u32(packed, mut at).to_u64() << 32
+        let size_bytes = take_u64(packed, mut at)
+        let file_rev = take_u64(packed, mut at)
         let width = take_u32(packed, mut at)
         let height = take_u32(packed, mut at)
         let path = take_text(packed, mut at)
         let file_name = take_text(packed, mut at)
         let timestamp_label = take_text(packed, mut at)
         if timestamp_label.is_empty() { break }
-        photos.push(glance.CapturedPhoto { path, file_name, width, height, size_bytes, timestamp_label })
+        photos.push(glance.CapturedPhoto { path, file_name, width, height, size_bytes, timestamp_label, file_rev })
     }
     photos
 }
@@ -473,6 +476,11 @@ priv fn take_u32(packed: Vec<u8>, mut at: u64) -> u32 {
     for i in 0..4u64 { value = value | packed[at + i].to_u32() << (8 * i).to_u32() }
     at += 4
     value
+}
+
+priv fn take_u64(packed: Vec<u8>, mut at: u64) -> u64 {
+    let low = take_u32(packed, mut at).to_u64()
+    low | take_u32(packed, mut at).to_u64() << 32
 }
 
 priv fn take_text(packed: Vec<u8>, mut at: u64) -> str {
@@ -769,7 +777,9 @@ priv fn FakeCamera.do_scan(f: FakeCamera, dir: str, offset: u32, limit: u32) -> 
         if file.path != std.path.join(dir, file.file_name) { continue }
         if page.total >= offset.to_u64() && page.photos.len() < limit.to_u64() { page.photos.push(file.clone()) }
         page.total += 1
+        for byte in std.bytes.of_str("${file.file_name}/${file.file_rev}/") { page.folder_rev = (page.folder_rev ^ byte.to_u64()).wrapping_mul(0x100_0000_01B3) }
     }
+    if page.total > 0 && page.folder_rev == 0 { page.folder_rev = 1 }
     page
 }
 

@@ -34,7 +34,8 @@ test "an unknown handle is refused and out values are zeroed" {
         // Files need no camera, but they do need a path.
         let no_path: Vec<u8> = []
         let total: u32 = 7
-        assert CameraSys.scan_folder(no_path, 0, 10, mut total, mut none.items.slice_mut(0, 0)) == 0 && total == 0
+        let folder_rev: u64 = 7
+        assert CameraSys.scan_folder(no_path, 0, 10, mut total, mut folder_rev, mut none.items.slice_mut(0, 0)) == 0 && total == 0 && folder_rev == 0
         w = 7
         h = 7
         assert CameraSys.load_image_rgba(no_path, 64, mut none.items.slice_mut(0, 0), mut w, mut h) == ERR_INVALID && w == 0 && h == 0

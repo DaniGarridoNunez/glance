@@ -215,16 +215,24 @@ int32_t glance_cam_trash_file(const uint8_t *path, size_t path_len);
 // However many there are, `out_total` gets the number of them all, and `out` those from place `offset`
 // on, at most `limit`. Headers of the folder listed last are remembered, so that the next pages are quick.
 // Returns the full length and writes only when `out_len` holds it all; the folder can change between
-// calls, so check the length and the total again. 0 when there are no pictures from `offset` on; the total
-// is 0 too when there are none at all, or `dir` is missing, unreadable or not valid.
+// calls, so check the length, the total and the revision again. 0 when there are no pictures from `offset`
+// on; the total is 0 too when there are none at all, or `dir` is missing, unreadable or not valid.
 //
-//   u32 count, then for each picture u64 size in bytes, u32 width, u32 height (as shown, after its EXIF
-//   orientation), u32 length, the path, u32 length, the file name, u32 length, the modification time in
-//   local time as "YYYY-MM-DD-HHMMSS"
+// `out_folder_rev` gets the revision of the whole list, whichever part of it was asked for: a hash of the
+// name and revision of every picture, in order. Two pages with the same one are of the same list. It is
+// 0 only when there are no pictures.
+//
+//   u32 count, then for each picture u64 size in bytes, u64 file revision, u32 width, u32 height (as shown,
+//   after its EXIF orientation), u32 length, the path, u32 length, the file name, u32 length, the
+//   modification time in local time as "YYYY-MM-DD-HHMMSS"
+//
+// The file revision is never 0. It is a hash of the disk, inode, size, modification time and status change
+// time, so it changes when another file takes the name and when the file is written to, even if its size and
+// modification time are put back.
 //
 // Numbers are little-endian and unaligned, texts UTF-8.
 size_t glance_cam_scan_folder(const uint8_t *dir, size_t dir_len, uint32_t offset, uint32_t limit,
-                              uint32_t *out_total, uint8_t *out, size_t out_len);
+                              uint32_t *out_total, uint64_t *out_folder_rev, uint8_t *out, size_t out_len);
 // Decodes a picture file, turned upright, as tight, top-down sRGB RGBA8 with straight alpha for
 // ui.Window.upload_image. Sized as copy_thumb_rgba is: the longer side at most max_edge (clamped to
 // THUMB_EDGE_MIN..MAX), never scaled up, and max_edge * max_edge * 4 bytes always enough.

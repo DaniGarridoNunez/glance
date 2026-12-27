@@ -481,6 +481,11 @@ static uint32_t read_le(NSData *data, size_t *at) {
     return CFSwapInt32LittleToHost(value);
 }
 
+static uint64_t read_le64(NSData *data, size_t *at) {
+    const uint64_t low = read_le(data, at);
+    return low | (uint64_t)read_le(data, at) << 32;
+}
+
 static NSString *read_text(NSData *data, size_t *at) {
     uint32_t len = read_le(data, at);
     NSString *text = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(*at, len)] encoding:NSUTF8StringEncoding];
@@ -615,16 +620,18 @@ static void set_changed(NSString *path, time_t seconds, long nanoseconds) {
 static NSData *scan_page(NSString *dir, uint32_t offset, uint32_t limit, uint32_t *total) {
     NSData *path = [dir dataUsingEncoding:NSUTF8StringEncoding];
     *total = 77;
-    size_t len = glance_cam_scan_folder(path.bytes, path.length, offset, limit, total, NULL, 0);
-    CHECK(*total != 77);
+    uint64_t rev = 77;
+    size_t len = glance_cam_scan_folder(path.bytes, path.length, offset, limit, total, &rev, NULL, 0);
+    CHECK(*total != 77 && rev != 77 && (rev == 0) == (*total == 0));
     NSMutableData *out = [NSMutableData dataWithLength:len];
     if (len == 0) return out;
     // A short buffer is left alone.
     uint8_t *bytes = out.mutableBytes;
     bytes[0] = 77;
-    CHECK(glance_cam_scan_folder(path.bytes, path.length, offset, limit, NULL, bytes, len - 1) == len && bytes[0] == 77);
+    CHECK(glance_cam_scan_folder(path.bytes, path.length, offset, limit, NULL, NULL, bytes, len - 1) == len && bytes[0] == 77);
     uint32_t again = 0;
-    CHECK(glance_cam_scan_folder(path.bytes, path.length, offset, limit, &again, bytes, len) == len && again == *total);
+    uint64_t same = 0;
+    CHECK(glance_cam_scan_folder(path.bytes, path.length, offset, limit, &again, &same, bytes, len) == len && again == *total && same == rev);
     return out;
 }
 
@@ -641,8 +648,8 @@ static NSArray<NSString *> *scanned_page(NSString *dir, uint32_t offset, uint32_
     size_t at = 0;
     const uint32_t count = read_le(packed, &at);
     for (uint32_t i = 0; i < count; i++) {
-        uint64_t size = read_le(packed, &at);
-        size |= (uint64_t)read_le(packed, &at) << 32;
+        const uint64_t size = read_le64(packed, &at);
+        CHECK(read_le64(packed, &at) != 0);
         const uint32_t w = read_le(packed, &at), h = read_le(packed, &at);
         NSString *path = read_text(packed, &at), *name = read_text(packed, &at), *stamp = read_text(packed, &at);
         CHECK([path isEqualToString:[[dir stringByAppendingString:@"/"] stringByAppendingString:name]]);
@@ -661,6 +668,21 @@ static NSArray<NSString *> *scanned_page(NSString *dir, uint32_t offset, uint32_
 static NSArray<NSString *> *scanned(NSString *dir, uint32_t limit) {
     uint32_t total;
     return scanned_page(dir, 0, limit, &total);
+}
+
+// The revision of the folder, asked for with a page of `limit` from `offset` on.
+static uint64_t folder_rev(NSString *dir, uint32_t offset, uint32_t limit) {
+    NSData *path = [dir dataUsingEncoding:NSUTF8StringEncoding];
+    uint64_t rev = 77;
+    glance_cam_scan_folder(path.bytes, path.length, offset, limit, NULL, &rev, NULL, 0);
+    return rev;
+}
+
+// The revision of the newest picture in the folder.
+static uint64_t newest_rev(NSString *dir) {
+    NSData *packed = scan(dir, 1);
+    size_t at = 4 + 8;
+    return read_le64(packed, &at);
 }
 
 static void test_a_folder_is_listed_newest_first(void) {
@@ -720,10 +742,12 @@ static void test_a_folder_without_pictures_lists_nothing(void) {
     CHECK(scan([dir stringByAppendingPathComponent:@"none"], 10).length == 0);
     CHECK(scan(@"", 10).length == 0);
     uint32_t total = 7;
-    CHECK(glance_cam_scan_folder(NULL, 0, 0, 10, &total, NULL, 0) == 0 && total == 0);
+    uint64_t rev = 7;
+    CHECK(glance_cam_scan_folder(NULL, 0, 0, 10, &total, &rev, NULL, 0) == 0 && total == 0 && rev == 0);
     total = 7;
-    CHECK(glance_cam_scan_folder((const uint8_t *)"\xff\xfe", 2, 0, 10, &total, NULL, 0) == 0 && total == 0);
-    CHECK(glance_cam_scan_folder((const uint8_t *)"/tmp\0x", 6, 0, 10, NULL, NULL, 0) == 0);
+    rev = 7;
+    CHECK(glance_cam_scan_folder((const uint8_t *)"\xff\xfe", 2, 0, 10, &total, &rev, NULL, 0) == 0 && total == 0 && rev == 0);
+    CHECK(glance_cam_scan_folder((const uint8_t *)"/tmp\0x", 6, 0, 10, NULL, NULL, NULL, 0) == 0);
     remove_folder(dir);
 }
 
@@ -774,6 +798,109 @@ static void test_a_file_written_again_is_read_again(void) {
     write_picture(path, UTTypePNG, 16, 8, 0, 255);
     CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 16x8" ]]);
     remove_folder(dir);
+}
+
+// Writes over the file at `path` without replacing it, and gives it back its modification time.
+static void overwrite(NSString *path, NSData *bytes, time_t seconds) {
+    struct stat before, after;
+    CHECK(stat(path.UTF8String, &before) == 0);
+    int fd = open(path.UTF8String, O_WRONLY);
+    CHECK(fd >= 0 && pwrite(fd, bytes.bytes, bytes.length, 0) == (ssize_t)bytes.length && close(fd) == 0);
+    set_changed(path, seconds, 0);
+    // Nothing but the status change time tells.
+    CHECK(stat(path.UTF8String, &after) == 0 && before.st_ino == after.st_ino && before.st_size == after.st_size);
+    CHECK(before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec && before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec);
+}
+
+static void test_a_file_replaced_by_one_just_like_it_has_another_revision(void) {
+    NSString *dir = new_folder(), *path = [dir stringByAppendingPathComponent:@"p.png"], *other = [dir stringByAppendingPathComponent:@"q.tmp"];
+    // Bitmaps are not compressed: with as many pixels they are as long. The kind goes by what is in the file.
+    write_picture(path, UTTypeBMP, 40, 20, 0, 255);
+    set_changed(path, 1700000000, 0);
+    NSMutableData *recoloured = [NSMutableData dataWithContentsOfFile:path];
+    memset((uint8_t *)recoloured.mutableBytes + recoloured.length - 30, 0x55, 30);
+    write_picture(other, UTTypeBMP, 20, 40, 0, 255);
+    NSData *turned = [NSData dataWithContentsOfFile:other];
+    CHECK(turned.length == recoloured.length);
+
+    uint64_t file = newest_rev(dir), folder = folder_rev(dir, 0, 9);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 40x20" ]] && newest_rev(dir) == file && folder_rev(dir, 0, 9) == folder);
+
+    // The same size in pixels and bytes, and the same time: only the picture is another.
+    overwrite(path, recoloured, 1700000000);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 40x20" ]]);
+    CHECK(newest_rev(dir) != file && folder_rev(dir, 0, 9) != folder);
+    file = newest_rev(dir);
+    folder = folder_rev(dir, 0, 9);
+
+    // With another shape one sees that the header was not remembered.
+    overwrite(path, turned, 1700000000);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 20x40" ]]);
+    CHECK(newest_rev(dir) != file && folder_rev(dir, 0, 9) != folder);
+    file = newest_rev(dir);
+    folder = folder_rev(dir, 0, 9);
+
+    // Another file, with the same bytes even, takes its name.
+    CHECK([turned writeToFile:other atomically:NO]);
+    set_changed(other, 1700000000, 0);
+    CHECK(rename(other.UTF8String, path.UTF8String) == 0);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 20x40" ]]);
+    CHECK(newest_rev(dir) != file && folder_rev(dir, 0, 9) != folder);
+    remove_folder(dir);
+}
+
+static void test_a_folder_has_another_revision_after_any_change(void) {
+    NSString *dir = new_folder();
+    NSString *(^in)(NSString *) = ^(NSString *name) { return [dir stringByAppendingPathComponent:name]; };
+    CHECK(folder_rev(dir, 0, 9) == 0);
+    for (int i = 0; i < 5; i++) {
+        NSString *path = in([NSString stringWithFormat:@"%d.png", i]);
+        write_picture(path, UTTypePNG, 8, 4, 0, 255);
+        set_changed(path, 1700000000 + i, 0);
+    }
+    __block uint64_t last = folder_rev(dir, 0, 9);
+    CHECK(last != 0);
+    // Whichever page is asked for, and what is not listed does not count.
+    CHECK([@"no" writeToFile:in(@"notes.txt") atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    CHECK(folder_rev(dir, 0, 0) == last && folder_rev(dir, 3, 1) == last && folder_rev(dir, 99, 9) == last);
+    void (^changed)(NSString *) = ^(NSString *now) {
+        const uint64_t rev = folder_rev(dir, 0, 1);
+        CHECK(rev != 0 && rev != last && rev == folder_rev(dir, 2, 2));
+        last = rev;
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (NSString *entry in scanned(dir, 9)) [names addObject:[entry substringToIndex:1]];
+        CHECK([[names componentsJoinedByString:@""] isEqualToString:now]);
+    };
+    // Renamed in its place.
+    CHECK(rename(in(@"3.png").UTF8String, in(@"x.png").UTF8String) == 0);
+    changed(@"4x210");
+    // Two change places around a third, which stays where it is.
+    set_changed(in(@"x.png"), 1700000001, 0);
+    set_changed(in(@"1.png"), 1700000003, 0);
+    changed(@"412x0");
+    // Replaced, removed and added.
+    write_picture(in(@"new.tmp"), UTTypePNG, 8, 4, 0, 255);
+    set_changed(in(@"new.tmp"), 1700000002, 0);
+    CHECK(rename(in(@"new.tmp").UTF8String, in(@"2.png").UTF8String) == 0);
+    changed(@"412x0");
+    CHECK(unlink(in(@"0.png").UTF8String) == 0);
+    changed(@"412x");
+    write_picture(in(@"5.png"), UTTypePNG, 8, 4, 0, 255);
+    changed(@"5412x");
+    remove_folder(dir);
+
+    // The names count by themselves, also on a disk where a new one leaves the file's times alone.
+    uint64_t (^named)(NSArray<NSString *> *) = ^(NSArray<NSString *> *names) {
+        NSMutableArray<GlanceFile *> *files = [NSMutableArray array];
+        for (NSString *name in names) {
+            GlanceFile *file = [[GlanceFile alloc] init];
+            file->name = name;
+            [files addObject:file];
+        }
+        return folder_revision(files);
+    };
+    const uint64_t ab = named(@[ @"a", @"b" ]);
+    CHECK(ab == named(@[ @"a", @"b" ]) && ab != named(@[ @"b", @"a" ]) && ab != named(@[ @"a", @"c" ]) && ab != named(@[ @"ab" ]));
 }
 
 static int32_t load_rgba(NSString *path, uint32_t edge, NSMutableData *px, uint32_t *w, uint32_t *h) {
@@ -982,6 +1109,8 @@ int main(void) {
         test_a_folder_without_pictures_lists_nothing,
         test_a_large_folder_is_listed_to_its_last_picture,
         test_a_file_written_again_is_read_again,
+        test_a_file_replaced_by_one_just_like_it_has_another_revision,
+        test_a_folder_has_another_revision_after_any_change,
         test_a_picture_file_is_scaled_to_fit_and_never_up,
         test_a_transparent_picture_keeps_its_colours,
         test_files_that_are_not_pictures_are_refused,

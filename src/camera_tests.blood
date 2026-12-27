@@ -465,8 +465,10 @@ priv fn pack_photos(photos: Vec<glance.CapturedPhoto>) -> Vec<u8> {
     let out: Vec<u8> = []
     push_u32(mut out, photos.len().to_u32())
     for p in photos {
-        push_u32(mut out, (p.size_bytes & 0xFFFF_FFFF).to_u32())
-        push_u32(mut out, (p.size_bytes >> 32).to_u32())
+        for value in [p.size_bytes, p.file_rev] {
+            push_u32(mut out, (value & 0xFFFF_FFFF).to_u32())
+            push_u32(mut out, (value >> 32).to_u32())
+        }
         push_u32(mut out, p.width)
         push_u32(mut out, p.height)
         for text in [p.path.clone(), p.file_name.clone(), p.timestamp_label.clone()] {
@@ -482,7 +484,7 @@ priv fn photo_file(dir: str, name: str, width: u32, height: u32) -> glance.Captu
 }
 
 test "a packed folder reads back, and a broken one is harmless" {
-    let photos: Vec<glance.CapturedPhoto> = [glance.CapturedPhoto { size_bytes: 0x1_2345_6789, ..photo_file("/p", "Cámara.png", 1280, 720) }, photo_file("/p", "b.jpg", 3, 4)]
+    let photos: Vec<glance.CapturedPhoto> = [glance.CapturedPhoto { size_bytes: 0x1_2345_6789, file_rev: 0xFEDC_BA98_7654_3210, ..photo_file("/p", "Cámara.png", 1280, 720) }, photo_file("/p", "b.jpg", 3, 4)]
     let packed = pack_photos(photos)
     assert unpack_photos(packed) == photos
     assert unpack_photos([]).is_empty()
@@ -516,9 +518,10 @@ test "the live host lists and loads the photos in a folder, without a camera" {
         let all = CameraHost.scan_folder(dir, 0, 256)
         let photos = all.photos.clone()
         assert all.total == 200 && photos.len() == 200 && pack_photos(photos).len() > FOLDER_CAP
-        assert CameraHost.scan_folder(dir, 0, 3) == FolderPage { photos: photos.slice(0, 3), total: 200 }
-        assert CameraHost.scan_folder(dir, 190, 256) == FolderPage { photos: photos.slice(190, 200), total: 200 }
-        assert CameraHost.scan_folder(dir, 200, 256) == FolderPage { total: 200 }
+        assert CameraHost.scan_folder(dir, 0, 3) == FolderPage { photos: photos.slice(0, 3), total: 200, folder_rev: all.folder_rev }
+        assert CameraHost.scan_folder(dir, 190, 256) == FolderPage { photos: photos.slice(190, 200), total: 200, folder_rev: all.folder_rev }
+        assert CameraHost.scan_folder(dir, 200, 256) == FolderPage { total: 200, folder_rev: all.folder_rev }
+        assert all.folder_rev != 0 && photos.filter({ p => p.file_rev == 0 }).is_empty()
         let first = photos[0].clone()
         assert first.path == std.path.join(dir, first.file_name)
         assert first.width == 40 && first.height == 20 && first.size_bytes == png.len()
@@ -657,10 +660,13 @@ test "the fake host has the picture files it is given" {
         assert CameraHost.scan_folder("/p", 0, 10) == FolderPage {}
         let files: Vec<glance.CapturedPhoto> = [photo_file("/p", "c.png", 400, 200), photo_file("/q", "b.png", 8, 8), photo_file("/p", "a.jpg", 20, 40)]
         CameraFake.camera({ mut f => f.files = files.clone() })
-        assert CameraHost.scan_folder("/p", 0, 10) == FolderPage { photos: [files[0].clone(), files[2].clone()], total: 2 }
-        assert CameraHost.scan_folder("/p", 0, 1) == FolderPage { photos: [files[0].clone()], total: 2 }
-        assert CameraHost.scan_folder("/p", 1, 9) == FolderPage { photos: [files[2].clone()], total: 2 }
-        assert CameraHost.scan_folder("/p", 2, 9) == FolderPage { total: 2 }
+        // Whichever part is asked for, the revision is that of the whole folder.
+        let folder_rev = CameraHost.scan_folder("/p", 0, 10).folder_rev
+        assert folder_rev != 0 && folder_rev != CameraHost.scan_folder("/q", 0, 10).folder_rev
+        assert CameraHost.scan_folder("/p", 0, 10) == FolderPage { photos: [files[0].clone(), files[2].clone()], total: 2, folder_rev }
+        assert CameraHost.scan_folder("/p", 0, 1) == FolderPage { photos: [files[0].clone()], total: 2, folder_rev }
+        assert CameraHost.scan_folder("/p", 1, 9) == FolderPage { photos: [files[2].clone()], total: 2, folder_rev }
+        assert CameraHost.scan_folder("/p", 2, 9) == FolderPage { total: 2, folder_rev }
 
         let small = CameraHost.load_image_rgba("/p/c.png", 100)?
         assert small.width == 100 && small.height == 50 && small.rgba.len() == 100 * 50 * 4

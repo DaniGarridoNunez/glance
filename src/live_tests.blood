@@ -517,7 +517,7 @@ const SHOTS: str = "/Volumes/Card/Shots"
 /// The picture file number `n` in `dir`; higher ones are newer.
 fn picture(dir: str, n: u64) -> glance.CapturedPhoto {
     let file_name = "${1000 + n}.jpg"
-    glance.CapturedPhoto { path: "$dir/$file_name", file_name, width: 64, height: 48, size_bytes: 9, timestamp_label: "2026-01-02-03040${n % 10}" }
+    glance.CapturedPhoto { path: "$dir/$file_name", file_name, width: 64, height: 48, size_bytes: 9, timestamp_label: "2026-01-02-03040${n % 10}", file_rev: 1000 + n }
 }
 
 fn pictures(dir: str, count: u64) -> Vec<glance.CapturedPhoto> {
@@ -1006,7 +1006,7 @@ test "arrows pressed as the folder changes never reach for photos of the old one
                     // Nothing on screen pairs one folder's picture with the other's words.
                     let newest = if count > 0 { picture(to, count).path } else { "" }
                     assert l.s.save_dir == to && l.s.photo_count() == count && l.s.gallery_index == 0 && l.s.gallery_preview.is_none()
-                    assert l.s.selected_photo().is_some() == (count > 0) && l.cache.pending_preview == if count > 0 { .Some(newest.clone()) } else { .None }
+                    assert l.s.selected_photo().is_some() == (count > 0) && l.cache.pending_preview == if count > 0 { .Some(key_of(picture(to, count))) } else { .None }
                     let _ = drain(mut l, mut w, mut sh)
                     assert only_from(to) && l.cache.preview_path == newest && l.s.gallery_preview.is_some() == (count > 0)
                     let _ = check_owned(l, mut sh)
@@ -1144,6 +1144,140 @@ test "a folder that changed between two pages is listed again, with no photo lef
             let _ = check_owned(l, mut sh)
             l.cache.clear(mut sh)
         }
+    }
+}
+
+/// Checks that the gallery lists `files`, each once.
+fn check_listed(l: Live, files: Vec<glance.CapturedPhoto>) {
+    let paths: Set<str> = []
+    for p in l.s.gallery { let _ = paths.insert(p.path.clone()) }
+    assert paths.len() == files.len() && l.s.gallery == files && l.s.photo_count() == files.len()
+}
+
+test "two photos that change places around the end of the page are both listed, and once" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let all = pictures(PHOTOS, 400)
+        keep_as_files(all)
+        let l = opened(mut sh)
+        assert l.s.gallery.len() == 256
+        send(mut l, .OpenGallery)
+        send(mut l, .SelectGalleryPhoto { index: 100 })
+        let _ = drain(mut l, mut w, mut sh)
+        // Number 255 and number 257. Number 256, the last listed, stays where it is, and so does the total.
+        let now = all.clone()
+        now[254] = all[256].clone()
+        now[256] = all[254].clone()
+        assert now.len() == 400 && now[255] == all[255]
+        keep_as_files(now)
+        send(mut l, .LoadMoreGallery)
+        let _ = drain(mut l, mut w, mut sh)
+        assert l.s.gallery.len() == 400
+        check_listed(l, now)
+        assert l.s.gallery[254].path == all[256].path && l.s.gallery[256].path == all[254].path
+        assert l.s.selected_photo() == .Some(all[100].clone()) && l.s.gallery_preview.is_some()
+        // The photos that stayed as they were kept their textures.
+        assert loads() == ""
+        let _ = check_owned(l, mut sh)
+        l.cache.clear(mut sh)
+    }
+}
+
+test "a photo renamed or replaced on a page listed before is up to date after the next page" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        for rename in [true, false] {
+            let w = scene()
+            let all = pictures(PHOTOS, 700)
+            keep_as_files(all)
+            let l = opened(mut sh)
+            send(mut l, .OpenGallery)
+            send(mut l, .LoadMoreGallery)
+            let _ = drain(mut l, mut w, mut sh)
+            assert l.s.gallery.len() == 512
+            send(mut l, .SelectGalleryPhoto { index: 300 })
+            let _ = drain(mut l, mut w, mut sh)
+            let now = all.clone()
+            now[10] = if rename { glance.CapturedPhoto { path: "$PHOTOS/renamed.jpg", file_name: "renamed.jpg", ..all[10].clone() } } else { glance.CapturedPhoto { file_rev: 77, ..all[10].clone() } }
+            keep_as_files(now)
+            send(mut l, .LoadMoreGallery)
+            let _ = drain(mut l, mut w, mut sh)
+            check_listed(l, now)
+            let old = l.s.gallery.filter({ p => p.path == all[10].path }).len()
+            assert old == if rename { 0 } else { 1 }
+            assert l.s.gallery[10] == now[10] && l.s.gallery_index == 300 && l.s.selected_photo() == .Some(all[300].clone())
+            let _ = check_owned(l, mut sh)
+            l.cache.clear(mut sh)
+        }
+    }
+}
+
+test "the photo looked at stays, however many are added before it" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let all = pictures(PHOTOS, 1500)
+        keep_as_files(all.slice(1000, 1500))
+        let l = opened(mut sh)
+        send(mut l, .OpenGallery)
+        send(mut l, .SelectGalleryPhoto { index: 200 })
+        let _ = drain(mut l, mut w, mut sh)
+        // Another app copies a thousand newer ones into the folder.
+        keep_as_files(all)
+        send(mut l, .LoadMoreGallery)
+        let _ = drain(mut l, mut w, mut sh)
+        assert l.s.gallery_index == 1200 && l.s.selected_photo() == .Some(all[1200].clone()) && l.s.gallery_preview.is_some()
+        assert l.s.gallery == all.slice(0, 1280) && l.s.photo_count() == 1500
+        send(mut l, .LoadMoreGallery)
+        let _ = drain(mut l, mut w, mut sh)
+        check_listed(l, all)
+        l.cache.clear(mut sh)
+    }
+}
+
+test "a photo replaced by one that looks the same in the list is read again everywhere" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let all = pictures(PHOTOS, 300)
+        keep_as_files(all)
+        let l = opened(mut sh)
+        send(mut l, .OpenGallery)
+        let _ = drain(mut l, mut w, mut sh)
+        // Listed again as it was, nothing is read again: not the dock's either.
+        keep_as_files(all)
+        relist(mut l, mut sh, glance.GALLERY_PAGE)
+        let _ = drain(mut l, mut w, mut sh)
+        assert loads() == ""
+
+        // The newest: in the dock, in the viewer and in the filmstrip. Only its revision differs.
+        let replaced = glance.CapturedPhoto { file_rev: 77, ..all[0].clone() }
+        assert glance.CapturedPhoto { file_rev: all[0].file_rev, ..replaced.clone() } == all[0]
+        let now = all.clone()
+        now[0] = replaced.clone()
+        keep_as_files(now)
+        send(mut l, .LoadMoreGallery)
+        perform_all(mut l, mut w, mut sh)
+        // The dock's is read at once; the gallery's old ones are gone before anything is drawn.
+        assert loads() == replaced.path && l.cache.dock_rev == 77
+        assert l.s.gallery_preview.is_none() && l.s.gallery_thumb(replaced.path).is_none() && l.s.gallery_thumb(all[1].path).is_some()
+        let _ = drain(mut l, mut w, mut sh)
+        let path = replaced.path.clone()
+        assert loads() == "$path $path $path"
+        assert l.cache.preview_rev == 77 && l.s.gallery_preview.is_some() && l.s.gallery_thumb(path).is_some()
+        for e in l.cache.entries { if e.path == path { assert e.file_rev == 77 } }
+        check_listed(l, now)
+        let _ = check_owned(l, mut sh)
+        l.cache.clear(mut sh)
     }
 }
 
@@ -1315,6 +1449,38 @@ test "a kept folder that is gone can be forgotten, from the gallery and from Qui
             // The next run has nothing to say about it.
             l = opened(mut sh)
             assert l.s.toast.is_none() && !l.s.can_reset_folder()
+            l.cache.clear(mut sh)
+        }
+    }
+}
+
+test "forgetting a kept folder that is gone leaves one at the photo looked at, on any page" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let all = pictures(PHOTOS, 400)
+        // On the second page, and on the first with the second listed, which stays listed.
+        for index in [299u64, 3] {
+            let w = scene()
+            keep_as_files(all)
+            glance.prefs.store_save_dir(PREFS, .Some(SHOTS))?
+            let l = opened(mut sh)
+            assert l.s.save_dir == PHOTOS && l.s.has_saved_pref
+            send(mut l, .OpenGallery)
+            send(mut l, .LoadMoreGallery)
+            perform_all(mut l, mut w, mut sh)
+            send(mut l, .SelectGalleryPhoto { index })
+            let _ = drain(mut l, mut w, mut sh)
+            assert l.s.selected_photo() == .Some(all[index].clone())
+            keep_as_files(all)
+            send(mut l, .ResetSaveFolder)
+            let _ = drain(mut l, mut w, mut sh)
+            assert !l.s.has_saved_pref && l.s.gallery_index == index && l.s.selected_photo() == .Some(all[index].clone())
+            check_listed(l, all)
+            // It is the same folder, so its textures stay too.
+            assert l.cache.preview_path == all[index].path && l.s.gallery_preview.is_some() && loads() == ""
+            let _ = check_owned(l, mut sh)
             l.cache.clear(mut sh)
         }
     }

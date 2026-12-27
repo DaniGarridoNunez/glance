@@ -242,6 +242,9 @@ pub struct CapturedPhoto {
     pub size_bytes: u64
     /// Local time, for display.
     pub timestamp_label: str
+    /// Tells the file from any other that had or gets this path, also from itself once written to again. 0 until
+    /// the folder is listed, which no listed file has.
+    pub file_rev: u64 = 0
 }
 
 /// A photo's texture. `glance.live.GalleryCache` owns it, and nothing in `AppState` outlives it. Draw it with `ui.ImageId { raw: image }`.
