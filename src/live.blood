@@ -304,7 +304,7 @@ fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui
             let shown: Option<()> = try { glance.storage.reveal_photo(path)? }
             if shown.is_none() { say(mut l, "The photo could not be shown in Finder", .Failure) }
         }
-        .SavePhotoAs { path, file_name } => save_as(mut l, path, file_name)
+        .SavePhotoAs { path, file_name } => save_as(mut l, mut sh, path, file_name)
         .DeletePhoto { path } => delete(mut l, mut sh, path)
         .ChooseSaveFolder { current_dir } => choose_folder(mut l, mut sh, current_dir)
         .ResetSaveFolder => {
@@ -313,10 +313,8 @@ fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui
             if kept { say(mut l, "Reset to ${brief(l.s.save_dir_display)}", .Info) } else { say(mut l, "The other folder will be back next time", .Failure) }
         }
         .RevealSaveFolder { dir } => reveal_folder(mut l, dir)
-        .SyncGalleryTextures { selected_path, mode, center_index } => {
-            l.cache.aim(mut sh, l.s.gallery, selected_path ?? "", mode, center_index)
-            show_textures(mut l)
-        }
+        .SyncGalleryTextures => aim_gallery(mut l, mut sh, l.s.gallery_index)
+        .LoadMoreGallery { offset } => load_more(mut l, mut sh, offset)
         .Quit => { l.quit = true }
     }
 }
@@ -336,12 +334,15 @@ fn take_photo(mut l: Live, mut sh: ui.Window, epoch: u64, aspect: f32) needs { u
         e => { send(mut l, .PhotoFailed { message: write_problem(e.kind) }); return }
     }
     l.cache.dock = upload_shot(l.cache.dock, glance.GALLERY_THUMB_EDGE_PX, mut sh)
+    l.cache.dock_path = photo.path.clone()
     send(mut l, .PhotoSaved { photo, thumb: l.cache.dock })
 }
 
-/// Where photos go; the default until the folder is known.
+/// Where photos go; the default until the folder is known. The demo has no default to fall back on: its
+/// synthetic pictures stay out of the real folder, whatever happens.
 fn photos_dir(l: Live) -> Option<str> needs { std.sys.Env } {
-    if l.s.save_dir.is_empty() { glance.storage.resolve_photos_dir() } else { .Some(l.s.save_dir.clone()) }
+    if !l.s.save_dir.is_empty() { return .Some(l.s.save_dir.clone()) }
+    if l.demo { .None } else { glance.storage.resolve_photos_dir() }
 }
 
 /// Puts the photo just taken, at most `max_edge` on its longer side, in the texture of `old`, or a new one.
@@ -369,14 +370,26 @@ fn release(old: Option<glance.Thumb>, mut sh: ui.Window) needs { ui.WindowHost }
     if old is .Some(t) { sh.release_image(ui.ImageId { raw: t.image }) }
 }
 
-fn save_as(mut l: Live, path: str, file_name: str) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env } {
+fn save_as(mut l: Live, mut sh: ui.Window, path: str, file_name: str) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
     let dir = photos_dir(l) ?? "/"
     try {
-        if glance.storage.save_photo_as(path, file_name, dir)? is .Some(_) { say(mut l, "Saved copy", .Success) }
+        if glance.storage.save_photo_as(path, file_name, dir)? is .Some(copy) {
+            if glance.storage.is_directly_in(copy, l.s.save_dir) { list_copy(mut l, mut sh, copy) }
+            say(mut l, "Saved copy", .Success)
+        }
     } catch {
         std.sys.IoError { kind, .. } => say(mut l, write_problem(kind), .Failure)
         ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => say(mut l, "The save window could not be opened", .Failure)
     }
+}
+
+/// Lists the folder again now that the copy at `path` is in it, maybe in the place of another photo.
+fn list_copy(mut l: Live, mut sh: ui.Window, path: str) needs { ui.WindowHost, glance.camera.CameraHost } {
+    l.cache.forget(mut sh, path)
+    // As the list spells it, which the save window may not.
+    l.cache.forget(mut sh, std.path.join(l.s.save_dir, std.path.file_name(path) ?? ""))
+    // One more than before, so that the last photo listed is not pushed out.
+    relist(mut l, mut sh, glance.whole_pages(l.s.gallery.len() + 1))
 }
 
 /// Why a photo could not be written, short enough for a toast.
@@ -399,27 +412,27 @@ fn delete(mut l: Live, mut sh: ui.Window, path: str) needs { ui.WindowHost, glan
         }
     }
     l.cache.forget(mut sh, path)
-    if l.s.gallery.is_empty() || l.s.gallery[0].path == path {
-        let next: Option<str> = .None
-        for p in l.s.gallery { if next.is_none() && p.path != path { next = .Some(p.path.clone()) } }
-        l.cache.load_dock(mut sh, next)
+    if l.cache.dock.is_none() || l.cache.dock_path == path {
+        let left = l.s.gallery.clone()
+        left.retain({ p => p.path != path })
+        l.cache.load_dock(mut sh, left)
     }
     // Before anything is drawn, so that no texture just released is on screen.
     show_textures(mut l)
-    send(mut l, .PhotoDeleted { path: path.clone(), dock_thumb: l.cache.dock })
+    send(mut l, .PhotoDeleted { path: path.clone(), dock_thumb: l.cache.docked() })
 }
 
 // ---- The folder ----
 
-/// Where the demo's photos go: a folder of its own, so that synthetic pictures stay out of the real one.
-fn demo_dir(tmp: str) -> Option<str> { if tmp.is_empty() { .None } else { .Some(std.path.join(tmp, "Glance Demo")) } }
+/// Where the demo's photos go: a folder of its own among the temporary files, so that synthetic pictures stay
+/// out of the real one.
+fn demo_dir(tmp: str) -> str { std.path.join(if tmp.is_empty() { "/tmp" } else { tmp.clone() }, "Glance-demo") }
 
 /// Finds the folder for photos and lists what is in it: the one chosen in an earlier run if it is still
 /// there, otherwise the default. The demo neither reads that choice nor changes it.
 fn open_library(mut l: Live, mut sh: ui.Window) needs { ui.WindowHost, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
-    let usual = (if l.demo { demo_dir(std.sys.Env.var("TMPDIR") ?? "") } else { glance.storage.resolve_photos_dir() }) ?? ""
-    let chosen: Option<str> = if !l.demo && glance.prefs.resolve_prefs_path() is .Some(file) { glance.prefs.load_save_dir(file) } else { .None }
-    let .Some(dir) = move chosen else {
+    let usual = if l.demo { demo_dir(std.sys.Env.var("TMPDIR") ?? "") } else { glance.storage.resolve_photos_dir() ?? "" }
+    let .Some(dir) = kept_folder(l) else {
         show_folder(mut l, mut sh, usual, usual)
         return
     }
@@ -432,23 +445,50 @@ fn open_library(mut l: Live, mut sh: ui.Window) needs { ui.WindowHost, glance.ca
     say(mut l, "Save folder not found. Using ${brief(l.s.save_dir_display)}", .Info)
 }
 
+/// The folder kept for the next run, there or not. The demo neither has one nor sees the real one.
+fn kept_folder(l: Live) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if l.demo { return .None }
+    if glance.prefs.resolve_prefs_path() is .Some(file) { glance.prefs.load_save_dir(file) } else { .None }
+}
+
 fn is_folder(dir: str) -> bool needs { std.sys.Fs } {
     let found: Option<std.sys.Stat> = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))? }
     found is .Some(st) && st.kind is .Dir
 }
 
 /// Photos go to `dir` from now on, and the gallery lists it. Frees every texture of the folder before.
-fn show_folder(mut l: Live, mut sh: ui.Window, dir: str, usual: str) needs { ui.WindowHost, glance.camera.CameraHost, std.sys.Env } {
+fn show_folder(mut l: Live, mut sh: ui.Window, dir: str, usual: str) needs { ui.WindowHost, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
     l.cache.clear(mut sh)
-    let photos: Vec<glance.CapturedPhoto> = if dir.is_empty() { [] } else { glance.camera.CameraHost.scan_folder(dir, glance.MAX_GALLERY_ITEMS) }
-    l.cache.load_dock(mut sh, if photos.is_empty() { .None } else { .Some(photos[0].path.clone()) })
     let display = glance.prefs.display_path(dir, std.sys.Env.var("HOME") ?? "")
-    send(mut l, .SaveDirLoaded { dir: dir.clone(), default_dir: usual.clone(), display, custom: dir != usual })
-    send(mut l, .GalleryLoaded { photos, dock_thumb: l.cache.dock, preview: .None, thumbs: [] })
-    if l.s.gallery_open {
-        let selected = if l.s.selected_photo() is .Some(p) { p.path.clone() } else { "" }
-        l.cache.aim(mut sh, l.s.gallery, selected, l.s.gallery_mode, l.s.gallery_index)
+    send(mut l, .SaveDirLoaded { dir: dir.clone(), default_dir: usual.clone(), display, custom: dir != usual, saved_pref: kept_folder(l).is_some() })
+    relist(mut l, mut sh, glance.GALLERY_PAGE)
+}
+
+/// Lists the newest `most` photos of the folder as it is now. Only textures of photos that are gone or changed
+/// are freed, and the one looked at stays selected.
+fn relist(mut l: Live, mut sh: ui.Window, most: u64) needs { ui.WindowHost, glance.camera.CameraHost } {
+    let page = if l.s.save_dir.is_empty() { glance.camera.FolderPage {} } else { glance.camera.CameraHost.scan_folder(l.s.save_dir, 0, most.to_u32()) }
+    l.cache.drop_changed(mut sh, l.s.gallery, page.photos)
+    l.cache.load_dock(mut sh, page.photos)
+    send(mut l, .GalleryLoaded {
+        photos: page.photos.clone(), total: page.total, dock_thumb: l.cache.docked(), preview: l.cache.preview, thumbs: l.cache.thumbs()
+    })
+    if l.s.gallery_open { aim_gallery(mut l, mut sh, l.center()) }
+}
+
+/// Lists the photos after the `offset` listed, up to a whole page. The last one listed is asked for again: if it
+/// is not in its place, the folder has changed, and is listed anew so that no photo is left out or there twice.
+fn load_more(mut l: Live, mut sh: ui.Window, offset: u64) needs { ui.WindowHost, glance.camera.CameraHost } {
+    if offset != l.s.gallery.len() || offset >= l.s.gallery_total { return }
+    let end = glance.whole_pages(offset + 1)
+    if offset == 0 { relist(mut l, mut sh, end); return }
+    let page = glance.camera.CameraHost.scan_folder(l.s.save_dir, (offset - 1).to_u32(), (end - offset + 1).to_u32())
+    if page.total != l.s.gallery_total || page.photos.is_empty() || page.photos[0].path != l.s.gallery[offset - 1].path {
+        relist(mut l, mut sh, end)
+        return
     }
+    send(mut l, .GalleryPageLoaded { photos: page.photos.slice(1, page.photos.len()) })
+    if l.s.gallery_open { aim_gallery(mut l, mut sh, l.center()) }
 }
 
 /// Remembers `dir` for the next run, or with `.None` the default. False when that can't be written.
@@ -506,6 +546,8 @@ struct CacheEntry {
 /// released. `AppState` only has copies, which `show_textures` renews before the next frame is drawn.
 struct GalleryCache {
     dock: Option<glance.Thumb> = .None
+    /// The photo that `dock` shows.
+    dock_path: str = ""
     /// The photo that `preview` shows.
     preview_path: str = ""
     preview: Option<glance.Thumb> = .None
@@ -525,14 +567,45 @@ fn GalleryCache.clear(mut c: GalleryCache, mut sh: ui.Window) needs { ui.WindowH
     c = GalleryCache { clock: c.clock }
 }
 
-/// Puts the photo at `path` in the dock, or nothing.
-fn GalleryCache.load_dock(mut c: GalleryCache, mut sh: ui.Window, path: Option<str>) needs { ui.WindowHost, glance.camera.CameraHost } {
-    if path is .Some(p) {
-        c.dock = upload_file(c.dock, p, glance.GALLERY_THUMB_EDGE_PX, mut sh)
-    } else {
-        release(c.dock, mut sh)
-        c.dock = .None
+/// How many photos to try for the dock. One damaged file should not leave it empty.
+const DOCK_TRIES: u64 = 8
+
+/// Puts the newest of `photos` that can be read in the dock, or nothing.
+fn GalleryCache.load_dock(mut c: GalleryCache, mut sh: ui.Window, photos: Vec<glance.CapturedPhoto>) needs { ui.WindowHost, glance.camera.CameraHost } {
+    for i in 0..std.num.min<u64>(DOCK_TRIES, photos.len()) {
+        c.dock_path = photos[i].path.clone()
+        c.dock = upload_file(c.dock, c.dock_path, glance.GALLERY_THUMB_EDGE_PX, mut sh)
+        if c.dock.is_some() { return }
     }
+    release(c.dock, mut sh)
+    c.dock = .None
+}
+
+/// The dock's texture and whose it is.
+fn GalleryCache.docked(c: GalleryCache) -> Option<glance.GalleryThumb> {
+    if c.dock is .Some(thumb) { .Some(glance.GalleryThumb { path: c.dock_path.clone(), thumb }) } else { .None }
+}
+
+/// The small textures and whose they are.
+fn GalleryCache.thumbs(c: GalleryCache) -> Vec<glance.GalleryThumb> {
+    let thumbs: Vec<glance.GalleryThumb> = []
+    for e in c.entries { thumbs.push(glance.GalleryThumb { path: e.path.clone(), thumb: e.thumb }) }
+    thumbs
+}
+
+/// Frees the textures of the photos of `before` that are not in `now`, or not as they were.
+fn GalleryCache.drop_changed(mut c: GalleryCache, mut sh: ui.Window, before: Vec<glance.CapturedPhoto>, now: Vec<glance.CapturedPhoto>) needs { ui.WindowHost } {
+    let paths: Vec<str> = [c.preview_path.clone()]
+    for e in c.entries { paths.push(e.path.clone()) }
+    for path in paths {
+        let photo = photo_at(now, path)
+        if photo.is_none() || photo != photo_at(before, path) { c.forget(mut sh, path) }
+    }
+}
+
+fn photo_at(photos: Vec<glance.CapturedPhoto>, path: str) -> Option<glance.CapturedPhoto> {
+    for p in photos { if p.path == path { return .Some(p.clone()) } }
+    .None
 }
 
 /// Asks for the large texture of the photo at `selected`, freeing the one of another photo, and for the small
@@ -551,15 +624,18 @@ fn GalleryCache.drop_preview(mut c: GalleryCache, mut sh: ui.Window) needs { ui.
 
 /// Asks for the small textures of the `most` photos around `center`, which are now the last to go.
 fn GalleryCache.focus(mut c: GalleryCache, photos: Vec<glance.CapturedPhoto>, center: u64, most: u64) {
-    c.center = center
     c.clock += 1
     c.pending_thumbs.clear()
-    let first = glance.view.strip_start(center, photos.len(), most)
+    // Never past the end, whatever was asked for.
+    let middle = std.num.min<u64>(center, photos.len().saturating_sub(1))
+    c.center = middle
+    if photos.is_empty() { return }
+    let first = glance.view.strip_start(middle, photos.len(), most)
     let end = std.num.min<u64>(first + most, photos.len())
     for i in 0..most {
         let away = most - 1 - i
-        if away > 0 && center >= first + away { c.need(photos[center - away].path) }
-        if center + away < end { c.need(photos[center + away].path) }
+        if away > 0 && middle >= first + away { c.need(photos[middle - away].path) }
+        if middle + away < end { c.need(photos[middle + away].path) }
     }
 }
 
@@ -627,9 +703,18 @@ fn follow_grid(mut l: Live, w: ui.Scene<glance.Msg>) {
     }
 }
 
+/// The photo in the middle of what is on screen: the grid can be scrolled away from the selected one.
+fn Live.center(l: Live) -> u64 { if l.s.gallery_mode is .Grid { l.cache.center } else { l.s.gallery_index } }
+
+/// Asks for the textures of what the gallery shows: the selected photo large, and small ones around `center`.
+/// It goes by the state of this moment alone, because the folder may have changed since anyone asked.
+fn aim_gallery(mut l: Live, mut sh: ui.Window, center: u64) needs { ui.WindowHost } {
+    let selected = if l.s.selected_photo() is .Some(p) { p.path.clone() } else { "" }
+    l.cache.aim(mut sh, l.s.gallery, selected, l.s.gallery_mode, center)
+    show_textures(mut l)
+}
+
 /// Tells the view which textures there are now.
 fn show_textures(mut l: Live) needs { ui.WindowHost } {
-    let thumbs: Vec<glance.GalleryThumb> = []
-    for e in l.cache.entries { thumbs.push(glance.GalleryThumb { path: e.path.clone(), thumb: e.thumb }) }
-    send(mut l, .GalleryTexturesUpdated { preview: l.cache.preview, thumbs })
+    send(mut l, .GalleryTexturesUpdated { preview: l.cache.preview, thumbs: l.cache.thumbs() })
 }

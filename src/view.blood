@@ -669,7 +669,7 @@ fn drawable(t: Option<glance.Thumb>) -> Option<glance.Thumb> {
 /// is chosen there.
 fn last_photo(s: glance.AppState, mut v: ui.View<glance.Msg>) {
     let edge = glance.theme.THUMB
-    let n = s.gallery.len()
+    let n = s.photo_count()
     let picture = drawable(s.thumb)
     v.stack("thumb", ui.Box { w: .Fixed { pt: edge }, h: .Fixed { pt: edge } }) { mut v =>
         if picture is .Some(th) {
@@ -931,17 +931,20 @@ fn tools_popover(s: glance.AppState, f: Frame, mut v: ui.View<glance.Msg>) {
         option_row(mut v, "folder", "Save to", title) { mut v =>
             folder_button(mut v, s, glance.theme.CHIP_H, 150.0)
             chip(mut v, "change", "Change…", false, .ChooseSaveFolder)
-            if s.custom_save_dir { chip(mut v, "reset", "Reset", false, .ResetSaveFolder) }
+            if s.can_reset_folder() { chip(mut v, "reset", "Reset", false, .ResetSaveFolder) }
         }
     }
 }
 
-/// The folder that photos go to, in at most `room` points of words. A click shows it in Finder.
+/// The folder that photos go to, in at most `room` points of words, or with only its symbol where a few letters
+/// of its name are all that fits. A click shows it in Finder.
 fn folder_button(mut v: ui.View<glance.Msg>, s: glance.AppState, h: f32, room: f32) {
     let place = folder_name(s)
+    let words = fit(mut v, place, glance.theme.font(12.0), room, .Folders)
+    let readable = room >= 100.0 || words == place || words.starts_with("…/")
     control(mut v, "reveal", "Show $place in Finder", .Hug, h, 9.0, glance.theme.control(.Raised, 9.0), .RevealSaveFolder) { mut v =>
         symbol(mut v, "folder", 11.0, glance.theme.text_muted())
-        text(mut v, "label", fit(mut v, place, glance.theme.font(12.0), room, .Folders), glance.theme.font(12.0), glance.theme.text())
+        if readable { text(mut v, "label", words, glance.theme.font(12.0), glance.theme.text()) }
     }
 }
 
@@ -1066,21 +1069,24 @@ fn gallery(s: glance.AppState, said: Option<PlacedToast>, f: Frame, mut v: ui.Vi
     }
 }
 
-/// "3 of 12" for one photo, "12 photos" for all of them, or "Empty".
+/// "3 of 12" for one photo, "12 photos" for all of them, or "Empty". It counts those not listed yet too.
 fn gallery_count(s: glance.AppState, grid: bool) -> str {
-    let n = s.gallery.len()
+    let n = s.photo_count()
     if n > 1 { return if grid { "$n photos" } else { "${s.gallery_index + 1} of $n" } }
     if n == 1 || s.last_photo.is_some() { "1 photo" } else { "Empty" }
 }
 
 fn gallery_head(s: glance.AppState, said: Option<PlacedToast>, a: Album, grid: bool, mut v: ui.View<glance.Msg>) {
-    let count = gallery_count(s, grid)
     let count_font = glance.theme.font_digits(12.0, ui.FACE_REGULAR)
     let change_font = glance.theme.font_digits(12.0, ui.FACE_MEDIUM)
     let empty = s.selected_photo().is_none()
-    // Whatever the other words leave, with the gaps between them.
-    let taken = v.measure_text("Gallery", glance.theme.font_strong(14.0)) + v.measure_text(count, count_font) + v.measure_text("Change…", change_font) + 24.0 + FOLDER_EXTRA + 6.0 * 4.0 + ALBUM_END_W
-    let room = std.num.clamp<f32>(a.inner - taken, 24.0, 240.0)
+    // Without photos the same button is in the middle of the card.
+    let reset = s.can_reset_folder() && !empty
+    let reset_w = if !reset { 0.0 } else if a.wide { v.measure_text("Reset", change_font) + 24.0 + 6.0 } else { ACTION_H + 6.0 }
+    // The count and then the folder get whatever the other words leave, with the gaps between them.
+    let taken = v.measure_text("Gallery", glance.theme.font_strong(14.0)) + v.measure_text("Change…", change_font) + 24.0 + reset_w + FOLDER_EXTRA + 6.0 * 4.0 + ALBUM_END_W
+    let count = fit(mut v, gallery_count(s, grid), count_font, a.inner - taken, .End)
+    let room = std.num.min<f32>(a.inner - taken - v.measure_text(count, count_font), 240.0)
     v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: HEAD_H }, gap: 6.0, align: .Center }) { mut v =>
         head_start(said, mut v) { mut v =>
             heading(mut v, "Gallery")
@@ -1089,6 +1095,12 @@ fn gallery_head(s: glance.AppState, said: Option<PlacedToast>, a: Album, grid: b
             folder_button(mut v, s, ACTION_H, room)
             // Without photos the same button is in the middle of the card.
             if !empty { word_button(mut v, "change", "Change…", .Raised, ACTION_H, .ChooseSaveFolder) }
+            if reset && a.wide { word_button(mut v, "reset", "Reset", .Raised, ACTION_H, .ResetSaveFolder) }
+            if reset && !a.wide {
+                control(mut v, "reset", "Reset save folder", .Fixed { pt: ACTION_H }, ACTION_H, 0.0, glance.theme.control(.Raised, 9.0), .ResetSaveFolder) { mut v =>
+                    symbol(mut v, "arrow.uturn.backward", 12.0, glance.theme.text())
+                }
+            }
         }
         if !s.gallery.is_empty() {
             let (label, icon, mode): (str, str, glance.GalleryViewMode) = if grid { ("Show one photo", "photo", .Viewer) } else { ("Show all photos", "square.grid.2x2", .Grid) }
@@ -1100,10 +1112,11 @@ fn gallery_head(s: glance.AppState, said: Option<PlacedToast>, a: Album, grid: b
     }
 }
 
-/// The small texture of photo `i`. The newest is also in the dock, and so is there first.
+/// The small texture of photo `i`. The newest is as a rule also in the dock, and so is there first.
 fn small_texture(s: glance.AppState, i: u64) -> Option<glance.Thumb> {
     if i < s.gallery.len() && drawable(s.gallery_thumb(s.gallery[i].path)) is .Some(th) { return .Some(th) }
-    if i == 0 { drawable(s.thumb) } else { .None }
+    let docked = if i < s.gallery.len() { s.gallery[i].path == s.thumb_path } else { i == 0 }
+    if docked { drawable(s.thumb) } else { .None }
 }
 
 fn large_texture(s: glance.AppState) -> Option<glance.Thumb> {
@@ -1113,7 +1126,7 @@ fn large_texture(s: glance.AppState) -> Option<glance.Thumb> {
 
 /// The photo, whole, in a dark frame, between the buttons to its neighbours.
 fn stage(s: glance.AppState, a: Album, mut v: ui.View<glance.Msg>) {
-    let n = s.gallery.len()
+    let n = s.photo_count()
     let nav = n > 1
     let frame_w = a.inner - if nav { (NAV_W + NAV_GAP) * 2.0 } else { 0.0 }
     v.row("stage", ui.Box { w: .Fill, h: .Fixed { pt: a.stage_h }, gap: NAV_GAP, align: .Center }) { mut v =>
@@ -1266,6 +1279,11 @@ fn photo_grid(s: glance.AppState, a: Album, mut v: ui.View<glance.Msg>) {
                 }
             }
         }
+        if n < s.photo_count() {
+            v.row("more", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                word_button(mut v, "load", "Load more", .Raised, 32.0, .LoadMoreGallery)
+            }
+        }
     }
 }
 
@@ -1276,8 +1294,9 @@ fn no_photos(s: glance.AppState, a: Album, mut v: ui.View<glance.Msg>) {
         v.decorative()
         text(mut v, "title", "No photos yet", glance.theme.font_strong(15.0), glance.theme.text())
         text(mut v, "folder", fit(mut v, folder_name(s), font, a.inner - 32.0, .Folders), font, glance.theme.text_muted())
-        v.row("buttons", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
             word_button(mut v, "change", "Change Folder…", .Raised, 32.0, .ChooseSaveFolder)
+            if s.can_reset_folder() { word_button(mut v, "reset", "Reset", .Raised, 32.0, .ResetSaveFolder) }
         }
     }
 }
@@ -1292,48 +1311,108 @@ fn key_button(mut v: ui.View<glance.Msg>, key: str, label: str, shortcut: str, s
 
 // ---- The shortcuts ----
 
-/// The keys, what they do, and the same in fewer words for a narrow window.
-const SHORTCUTS: [(str, str, str); 16] = [
-    ("Space / Return", "Take photo / Cancel timer", "Photo / Cancel")
-    ("M", "Mirror / True View", "Mirror / True View")
-    ("F", "Freeze / Resume frame", "Freeze / Resume")
-    ("T / 0–4", "Timer menu / Instant, presets", "Timer / Presets")
-    ("V", "Open / Close Gallery", "Gallery")
-    ("← / →", "Browse Gallery photos", "Browse photos")
-    ("D", "Minimize / Expand dock", "Minimize dock")
-    ("L", "Cycle Ring Light", "Ring Light")
-    ("G", "Framing Guide / Gallery grid", "Guide / Grid")
-    ("P", "Pin window on top", "Pin on top")
-    ("A", "Fill / Fit framing", "Fill / Fit")
-    ("+ / −", "Digital zoom", "Zoom")
-    ("C", "Switch camera", "Switch camera")
-    ("S", "Mute / Unmute sound", "Mute sound")
-    ("⌘C / ⌘S", "Copy / Save photo as", "Copy / Save as")
-    ("Esc / ?", "Dismiss / Shortcuts", "Dismiss / Keys")
+/// What belongs together in the sheet: a title, then each key or button and what it does.
+struct Group {
+    title: str
+    rows: Vec<(str, str)>
+}
+
+const CAMERA_KEYS: [(str, str); 11] = [
+    ("Space / Return", "Take photo / Cancel timer")
+    ("M", "Mirror / True View")
+    ("F", "Freeze / Resume")
+    ("L", "Ring Light")
+    ("G", "Framing Guide")
+    ("A", "Fill / Fit")
+    ("+ / = / −", "Zoom in or out")
+    ("C", "Switch camera")
+    ("S", "Mute / Unmute sound")
+    ("P", "Pin on top")
+    ("D", "Minimize / Expand dock")
+]
+const TIMER_KEYS: [(str, str); 7] = [
+    ("T", "Timer menu")
+    ("0", "Instant")
+    ("1 – 4", "3s / 5s / 7s / 10s")
+    ("0 – 9", "Custom: type the seconds")
+    ("↑ / ↓", "Custom: one more / less")
+    ("Backspace", "Custom: delete a digit")
+    ("Return / Esc", "Custom: set / cancel")
+]
+/// The buttons without a key are here too, as something to click: "Delete" alone would pass for a key.
+const GALLERY_KEYS: [(str, str); 11] = [
+    ("V", "Open / Close Gallery")
+    ("← / →", "Previous / Next photo")
+    ("G", "All photos / One photo")
+    ("Space / Return", "Close Gallery")
+    ("⌘C", "Copy photo")
+    ("⌘S", "Save copy as")
+    ("Click Reveal", "Show photo in Finder")
+    ("Click Delete", "Twice: move photo to Trash")
+    ("Click Load more", "List older photos")
+    ("Click Change…", "Choose the save folder")
+    ("Click Reset", "Back to the default folder")
+]
+const APP_KEYS: [(str, str); 3] = [
+    ("Esc", "Cancel / Dismiss, step by step")
+    ("?", "This help")
+    ("⌘Q", "Quit")
 ]
 
-fn shortcuts_w(f: Frame) -> f32 { std.num.min<f32>(f.w - 32.0, 640.0) }
+/// The groups in columns of about the same height: two, or one where two are too narrow for the words.
+fn shortcut_columns(two: bool) -> Vec<Vec<Group>> {
+    let camera = Group { title: "Camera & Shutter", rows: CAMERA_KEYS.to_vec() }
+    let timer = Group { title: "Timer", rows: TIMER_KEYS.to_vec() }
+    let photos = Group { title: "Gallery & Photos", rows: GALLERY_KEYS.to_vec() }
+    let app = Group { title: "App", rows: APP_KEYS.to_vec() }
+    if two { [[camera, timer], [photos, app]] } else { [[camera, timer, photos, app]] }
+}
+
+const KEY_W: f32 = 108.0
+const KEY_H: f32 = 20.0
+const KEY_GAP: f32 = 4.0
+const GROUP_TITLE_H: f32 = 18.0
+const GROUP_GAP: f32 = 14.0
+
+fn group_h(g: Group) -> f32 { GROUP_TITLE_H + (KEY_H + KEY_GAP) * g.rows.len().to_f32() }
+
+fn column_h(groups: Vec<Group>) -> f32 {
+    let h = GROUP_GAP * (groups.len() - 1).to_f32()
+    for g in groups { h += group_h(g) }
+    h
+}
+
+const SHORTCUTS_GAP: f32 = 12.0
+const SHORTCUTS_FOOT_H: f32 = 16.0
+
+fn shortcuts_w(f: Frame) -> f32 { std.num.min<f32>(f.w - 32.0, 680.0) }
 
 fn shortcuts(s: glance.AppState, said: Option<PlacedToast>, f: Frame, mut v: ui.View<glance.Msg>) {
     let width = shortcuts_w(f)
-    let roomy = width >= 600.0
     let foot_font = glance.theme.font_digits(11.5, ui.FACE_REGULAR)
-    sheet(mut v, width, 12.0, SHEET_PAD, .ToggleShortcuts) { mut v =>
+    let columns = shortcut_columns(width >= 620.0)
+    let tallest: f32 = 0.0
+    for groups in columns { tallest = std.num.max<f32>(tallest, column_h(groups)) }
+    // As high as the window allows; the rest is scrolled to.
+    let room = f.h - 32.0 - SHEET_PAD * 2.0 - HEAD_H - SHORTCUTS_FOOT_H - SHORTCUTS_GAP * 2.0
+    sheet(mut v, width, SHORTCUTS_GAP, SHEET_PAD, .ToggleShortcuts) { mut v =>
         sheet_keys(mut v)
         v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: HEAD_H }, gap: 6.0, align: .Center }) { mut v =>
-            head_start(said, mut v) { mut v => heading(mut v, "Keyboard Shortcuts") }
+            head_start(said, mut v) { mut v => heading(mut v, "Shortcuts & Controls") }
             control(mut v, "close", "Close", .Fixed { pt: 26.0 }, 26.0, 0.0, glance.theme.control(.Raised, 13.0), .ToggleShortcuts) { mut v =>
                 symbol(mut v, "xmark", 10.0, glance.theme.text())
             }
         }
-        v.row("columns", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
-            for column in 0..2 {
-                v.col_ix(column, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
-                    for i in 0..8 { shortcut(SHORTCUTS[column * 8 + i], i, roomy, mut v) }
+        v.scroll("list", ui.Box { w: .Fill, h: .Fixed { pt: std.num.min<f32>(room, tallest) } }) { mut v =>
+            v.row("columns", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }) { mut v =>
+                for c in 0..columns.len() {
+                    v.col_ix(c, ui.Box { w: .Fill, h: .Hug, gap: GROUP_GAP }) { mut v =>
+                        for g in 0..columns[c].len() { shortcut_group(columns[c][g], g, mut v) }
+                    }
                 }
             }
         }
-        v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: SHORTCUTS_FOOT_H }, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
             let version = "Glance v${glance.APP_VERSION}"
             let room = width - SHEET_PAD * 2.0 - 12.0 - v.measure_text(version, foot_font) - v.measure_text("Saving to ", foot_font)
             text(mut v, "version", version, foot_font, glance.theme.text_muted())
@@ -1342,13 +1421,23 @@ fn shortcuts(s: glance.AppState, said: Option<PlacedToast>, f: Frame, mut v: ui.
     }
 }
 
-fn shortcut(entry: (str, str, str), i: u64, roomy: bool, mut v: ui.View<glance.Msg>) {
-    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: if roomy { 10.0 } else { 8.0 }, align: .Center }) { mut v =>
+fn shortcut_group(g: Group, i: u64, mut v: ui.View<glance.Msg>) {
+    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: KEY_GAP }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Fixed { pt: GROUP_TITLE_H }, align: .Center }) { mut v =>
+            text(mut v, "label", g.title, glance.theme.font_strong(12.0), glance.theme.text_muted())
+            v.describe_heading()
+        }
+        for r in 0..g.rows.len() { shortcut(g.rows[r], r, mut v) }
+    }
+}
+
+fn shortcut(entry: (str, str), i: u64, mut v: ui.View<glance.Msg>) {
+    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
         let cap = v.style(ui.Style { bg: .Some(glance.theme.white(0.05)), radius: 6.0, border_w: 1.0, border: .Some(glance.theme.white(0.10)) })
-        v.row("cap", ui.Box { style: cap, w: .Fixed { pt: 88.0 }, h: .Fixed { pt: 21.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.row("cap", ui.Box { style: cap, w: .Fixed { pt: KEY_W }, h: .Fixed { pt: KEY_H }, align: .Center, justify: .Center }) { mut v =>
             text(mut v, "key", entry.0, glance.theme.font_medium(11.0), glance.theme.text())
         }
-        text(mut v, "what", if roomy { entry.1 } else { entry.2 }, glance.theme.font(if roomy { 12.5 } else { 11.5 }), glance.theme.white(0.84))
+        text(mut v, "what", entry.1, glance.theme.font(12.5), glance.theme.white(0.84))
     }
 }
 

@@ -10,9 +10,10 @@ fn surface() -> ui.Window needs { ui.WindowHost } {
 
 fn scene() -> ui.Scene<glance.Msg> { ui.Scene.new<glance.Msg>(480.0, 360.0) }
 
-/// Live with one demo picture on screen, in the window of `scene()`.
+/// Live with one synthetic picture on screen, in the window of `scene()`. It has the real app's folders, not
+/// those of the demo.
 fn started(mut sh: ui.Window) -> Live needs { ui.WindowHost, glance.camera.CameraHost } {
-    let l = Live.new(glance.AppState.new(ui.WindowHost.now_ns()), true)
+    let l = Live.new(glance.AppState.new(ui.WindowHost.now_ns()), false)
     let opened = try glance.camera.CameraHost.open(true)
     assert opened.is_ok()
     l.fit(scene().vp())
@@ -636,7 +637,7 @@ test "the folder chosen in an earlier run is used again, unless it is gone or th
         l.cache.clear(mut sh)
 
         l = opened(mut sh, true)
-        assert l.s.save_dir == "/tmp/ada/Glance Demo" && !l.s.custom_save_dir && l.s.gallery.is_empty()
+        assert l.s.save_dir == "/tmp/ada/Glance-demo" && !l.s.can_reset_folder() && l.s.gallery.is_empty()
     }
 }
 
@@ -723,7 +724,7 @@ test "the demo never touches the preferences, and a folder that can't be kept is
         assert l.s.save_dir == SHOTS && l.s.custom_save_dir
         send(mut l, .ResetSaveFolder)
         perform_all(mut l, mut w, mut sh)
-        assert l.s.save_dir == "/tmp/ada/Glance Demo" && !l.s.custom_save_dir
+        assert l.s.save_dir == "/tmp/ada/Glance-demo" && !l.s.can_reset_folder()
         assert glance.prefs.load_save_dir(PREFS) == .Some("/Users/ada/Mine")
 
         // Without a home folder there is no file to keep it in.
@@ -818,7 +819,7 @@ test "however far one looks, no more than 48 small textures are kept, and each i
         let w = scene()
         keep_as_files(pictures(PHOTOS, 400))
         let l = opened(mut sh)
-        assert l.s.gallery.len() == glance.MAX_GALLERY_ITEMS.to_u64()
+        assert l.s.gallery.len() == glance.GALLERY_PAGE && l.s.photo_count() == 400
         send(mut l, .OpenGallery)
         for index in [0u64, 20, 60, 100, 255, 130, 3] {
             send(mut l, .SelectGalleryPhoto { index })
@@ -961,5 +962,394 @@ test "D makes the dock small and whole again, and the shutter works in both" {
 test "toasts name a folder in few words" {
     assert brief("~/Pictures/Glance") == "Pictures/Glance" && brief("/Volumes/Card/Shots") == SHOTS && brief("~") == "~"
     assert brief("~/Documents/A client with a long name/2026") == "2026"
-    assert brief("/private/var/folders/ab/cdefgh/T/Glance Demo") == "Glance Demo"
+    assert brief("/private/var/folders/ab/cdefgh/T/Glance-demo") == "Glance-demo"
+}
+
+// ---- A folder that changes while one browses ----
+
+/// Whether every texture loaded since `keep_as_files` is of a photo in `dir`.
+fn only_from(dir: str) -> bool needs { glance.camera.CameraFake } {
+    for path in loads().split(" ") { if !path.is_empty() && !path.starts_with("$dir/") { return false } }
+    true
+}
+
+test "arrows pressed as the folder changes never reach for photos of the old one" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        std.sys.Fs.make_dir_all(SHOTS)?
+        let sh = surface()
+        defer sh.close()
+        // To a folder with none, with fewer and with many more, and with the arrows before the button, after it
+        // and around it.
+        for count in [0u64, 1, 700] {
+            for order in 0u64..3 {
+                for reset in [false, true] {
+                    let w = scene()
+                    let (from, to) = if reset { (SHOTS, PHOTOS) } else { (PHOTOS, SHOTS) }
+                    glance.prefs.store_save_dir(PREFS, if reset { .Some(SHOTS) } else { .None })?
+                    let files = pictures(from, 5)
+                    for p in pictures(to, count) { files.push(p.clone()) }
+                    keep_as_files(files)
+                    let l = opened(mut sh)
+                    assert l.s.save_dir == from
+                    send(mut l, .OpenGallery)
+                    let _ = drain(mut l, mut w, mut sh)
+                    keep_as_files(files)
+
+                    if !reset { ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([SHOTS])) }
+                    if order != 1 { send(mut l, .GalleryNext) }
+                    send(mut l, if reset { .ResetSaveFolder } else { .ChooseSaveFolder })
+                    if order != 0 { for _ in 0..2 { send(mut l, .GalleryNext) } }
+                    assert l.s.gallery_index > 0
+                    perform_all(mut l, mut w, mut sh)
+
+                    // Nothing on screen pairs one folder's picture with the other's words.
+                    let newest = if count > 0 { picture(to, count).path } else { "" }
+                    assert l.s.save_dir == to && l.s.photo_count() == count && l.s.gallery_index == 0 && l.s.gallery_preview.is_none()
+                    assert l.s.selected_photo().is_some() == (count > 0) && l.cache.pending_preview == if count > 0 { .Some(newest.clone()) } else { .None }
+                    let _ = drain(mut l, mut w, mut sh)
+                    assert only_from(to) && l.cache.preview_path == newest && l.s.gallery_preview.is_some() == (count > 0)
+                    let _ = check_owned(l, mut sh)
+                    l.cache.clear(mut sh)
+                }
+            }
+        }
+    }
+}
+
+test "a folder window that is cancelled still shows the photo moved to" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        keep_as_files(pictures(PHOTOS, 5))
+        let l = opened(mut sh)
+        send(mut l, .OpenGallery)
+        let _ = drain(mut l, mut w, mut sh)
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+        send(mut l, .GalleryNext)
+        send(mut l, .ChooseSaveFolder)
+        let _ = drain(mut l, mut w, mut sh)
+        assert l.s.gallery_index == 1 && l.cache.preview_path == picture(PHOTOS, 4).path && l.s.gallery_preview.is_some()
+    }
+}
+
+test "textures are never looked for past the end of the list" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        let sh = surface()
+        defer sh.close()
+        for count in [0u64, 1, 2, 60] {
+            for center in [0u64, 1, 2, 59, 60, 5000] {
+                for mode in [glance.GalleryViewMode.Viewer, glance.GalleryViewMode.Grid] {
+                    let l = calm()
+                    l.s.gallery = pictures(PHOTOS, count)
+                    l.s.gallery_open = true
+                    l.s.gallery_mode = mode
+                    l.s.gallery_index = center
+                    perform(mut l, mut sh, .SyncGalleryTextures)
+                    let most = if mode is .Grid { glance.MAX_GALLERY_CACHE } else { VIEWER_THUMBS }
+                    assert l.cache.pending_thumbs.len() == std.num.min<u64>(count, most)
+                    assert l.cache.center == std.num.min<u64>(center, count.saturating_sub(1))
+                }
+            }
+        }
+    }
+}
+
+// ---- Folders of more than a page ----
+
+test "the arrows reach the oldest of 600 photos, page by page" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let all = pictures(PHOTOS, 600)
+        keep_as_files(all)
+        let l = opened(mut sh)
+        assert l.s.gallery == all.slice(0, 256) && l.s.photo_count() == 600
+        send(mut l, .OpenGallery)
+        for i in 1u64..600 {
+            send(mut l, .GalleryNext)
+            perform_all(mut l, mut w, mut sh)
+            assert l.s.gallery_index == i && l.s.selected_photo() == .Some(all[i].clone())
+        }
+        assert l.s.gallery == all && l.s.photo_count() == 600
+        let _ = drain(mut l, mut w, mut sh)
+        assert l.cache.preview_path == all[599].path && check_owned(l, mut sh) <= glance.MAX_GALLERY_CACHE + 2
+        send(mut l, .GalleryNext)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.gallery_index == 599
+        l.cache.clear(mut sh)
+    }
+}
+
+test "Load more goes on in the grid where one is, and loads what came into view" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let all = pictures(PHOTOS, 412)
+        keep_as_files(all)
+        let l = opened(mut sh)
+        send(mut l, .OpenGallery)
+        send(mut l, .SetGalleryMode { mode: .Grid })
+        let _ = drain(mut l, mut w, mut sh)
+        w.input_with(mut l, .Wheel { x: 240.0, y: 200.0, dy: 50_000.0 }, { l, mut v => glance.view.draw(l.s, mut v) }) { mut l, move msg, move cmds =>
+            send(mut l, move msg)
+            move cmds
+        }
+        l.dirty = true
+        paint(mut l, mut w, mut sh)
+        let _ = drain(mut l, mut w, mut sh)
+        let middle = glance.view.grid_middle(w, l.s) ?? 0
+        assert middle > 240 && l.s.gallery_thumb(all[256].path).is_none()
+        send(mut l, .LoadMoreGallery)
+        let _ = drain(mut l, mut w, mut sh)
+        assert l.s.gallery == all && glance.view.grid_middle(w, l.s) == .Some(middle) && l.s.gallery_index == 0
+        for i in 250u64..262 { assert l.s.gallery_thumb(all[i].path).is_some() }
+        let _ = check_owned(l, mut sh)
+        // Asked for again there is nothing more.
+        send(mut l, .LoadMoreGallery)
+        l.s.effects.push(.LoadMoreGallery { offset: 256 })
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.gallery == all
+        l.cache.clear(mut sh)
+    }
+}
+
+test "a folder that changed between two pages is listed again, with no photo left out or there twice" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        // Another app adds one, takes one away, does both, or the disk goes.
+        for change in 0u64..4 {
+            let w = scene()
+            let all = pictures(PHOTOS, 400)
+            keep_as_files(all)
+            let l = opened(mut sh)
+            send(mut l, .OpenGallery)
+            send(mut l, .SelectGalleryPhoto { index: 100 })
+            let _ = drain(mut l, mut w, mut sh)
+            let now: Vec<glance.CapturedPhoto> = if change == 0 || change == 2 { [picture(PHOTOS, 401)] } else { [] }
+            for i in 0..all.len() { if change != 3 && !(change > 0 && (i == 3 || change == 2 && i == 4)) { now.push(all[i].clone()) } }
+            keep_as_files(now)
+            send(mut l, .LoadMoreGallery)
+            let _ = drain(mut l, mut w, mut sh)
+            assert l.s.gallery == now && l.s.photo_count() == now.len()
+            assert l.s.selected_photo() == if change < 3 { .Some(all[100].clone()) } else { .None }
+            let _ = check_owned(l, mut sh)
+            l.cache.clear(mut sh)
+        }
+    }
+}
+
+test "after a photo is deleted an older one takes the last place on the page" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let left = pictures(PHOTOS, 300)
+        keep_as_files(left)
+        write_files(left)?
+        let l = opened(mut sh)
+        send(mut l, .OpenGallery)
+        send(mut l, .SelectGalleryPhoto { index: 5 })
+        let _ = drain(mut l, mut w, mut sh)
+        // Forty-four fill the page, and then there are no more to fill it with.
+        for n in 1u64..47 {
+            left.retain({ p => p.path != picture(PHOTOS, 296 - n).path })
+            for _ in 0..2 { send(mut l, .DeletePhoto) }
+            // By the time it is done the file is gone from the folder.
+            keep_as_files(left)
+            perform_all(mut l, mut w, mut sh)
+            assert l.s.photo_count() == 300 - n && l.s.gallery == left.slice(0, std.num.min<u64>(256, 300 - n)) && l.s.gallery_index == 5
+        }
+        let _ = check_owned(l, mut sh)
+        l.cache.clear(mut sh)
+    }
+}
+
+// ---- Copies saved into the folder itself ----
+
+test "a copy saved into the open folder is listed at once, and the photo looked at stays" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        for count in [3u64, 256, 300] {
+            let w = scene()
+            let before = pictures(PHOTOS, count)
+            keep_as_files(before)
+            write_files(before)?
+            let l = opened(mut sh)
+            send(mut l, .OpenGallery)
+            send(mut l, .SelectGalleryPhoto { index: 1 })
+            let _ = drain(mut l, mut w, mut sh)
+
+            // Elsewhere, or cancelled: the folder is as it was.
+            std.sys.Fs.make_dir_all("/Users/ada/Desktop")?
+            for reply in [Option.Some("/Users/ada/Desktop/a.jpg"), Option.None] {
+                keep_as_files(before)
+                ui.desktop.MemoryDesktopCtrl.push_save_reply(reply)
+                send(mut l, .SavePhotoAs)
+                let _ = drain(mut l, mut w, mut sh)
+                assert loads() == "" && l.s.gallery_index == 1
+            }
+
+            let copy = glance.CapturedPhoto { path: "$PHOTOS/copy.jpg", file_name: "copy.jpg", ..picture(PHOTOS, 9) }
+            let after: Vec<glance.CapturedPhoto> = [copy.clone()]
+            for p in before { after.push(p.clone()) }
+            keep_as_files(after)
+            // The save window may spell the folder in its own way.
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(if count == 3 { "$PHOTOS//./copy.jpg" } else { copy.path.clone() }))
+            send(mut l, .SavePhotoAs)
+            perform_all(mut l, mut w, mut sh)
+            assert said(l) == "Saved copy" && std.sys.Fs.exists(copy.path)? && l.s.photo_count() == count + 1
+            assert l.s.gallery == after.slice(0, std.num.min<u64>(after.len(), l.s.gallery.len())) && l.s.gallery.len() > std.num.min<u64>(count, 256)
+            // In the dock at once; the photo looked at kept its textures.
+            assert l.s.last_photo == .Some(copy.clone()) && l.s.thumb_path == copy.path && l.s.thumb.is_some()
+            assert l.s.gallery_index == 2 && l.s.selected_photo() == .Some(before[1].clone()) && l.s.gallery_preview.is_some()
+            let _ = drain(mut l, mut w, mut sh)
+            assert loads().starts_with(copy.path) && !loads().contains(before[1].path)
+            let _ = check_owned(l, mut sh)
+            l.cache.clear(mut sh)
+        }
+    }
+}
+
+test "a copy saved over a photo in the folder replaces its pictures everywhere" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        // Over an older photo, the one in the dock, and the one looked at itself.
+        for over in [1u64, 5, 3] {
+            let w = scene()
+            let before = pictures(PHOTOS, 5)
+            keep_as_files(before)
+            write_files(before)?
+            let l = opened(mut sh)
+            send(mut l, .OpenGallery)
+            send(mut l, .SelectGalleryPhoto { index: 2 })
+            let _ = drain(mut l, mut w, mut sh)
+            assert l.s.gallery_thumb(picture(PHOTOS, over).path).is_some()
+
+            // Written again, it is the newest, and even when all that is listed about it stays the same its
+            // pictures do not.
+            let replaced = picture(PHOTOS, over)
+            let after: Vec<glance.CapturedPhoto> = [replaced.clone()]
+            for p in before { if p.path != replaced.path { after.push(p.clone()) } }
+            keep_as_files(after)
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(replaced.path.clone()))
+            send(mut l, .SavePhotoAs)
+            perform_all(mut l, mut w, mut sh)
+            assert l.s.gallery == after && l.s.gallery_thumb(replaced.path).is_none() && l.s.photo_count() == 5
+            assert l.s.selected_photo() == .Some(picture(PHOTOS, 3)) && l.s.gallery_preview.is_none() == (over == 3)
+            assert l.s.thumb_path == replaced.path && loads() == replaced.path
+            let _ = drain(mut l, mut w, mut sh)
+            // Read again for the dock and the filmstrip, and large if it is the one looked at. No other was.
+            let want = if over == 3 { 3 } else { 2 }
+            let read = loads().split(" ")
+            assert read.len() == want && read.filter({ path => path == replaced.path }).len() == want
+            assert l.s.gallery_thumb(replaced.path).is_some() && l.s.gallery_preview.is_some()
+            let _ = check_owned(l, mut sh)
+            l.cache.clear(mut sh)
+        }
+    }
+}
+
+// ---- The demo's own folder ----
+
+test "the demo never writes to the real Pictures folder, whatever is set" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        glance.camera.CameraHost.open(true)?
+        // TMPDIR is not set.
+        let l = opened(mut sh, true)
+        begin_camera(mut l)
+        next_demo_frame(mut l, mut sh)
+        assert l.s.save_dir == "/tmp/Glance-demo" && !l.s.can_reset_folder()
+        send(mut l, .Shutter)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.last_photo is .Some(p) && p.path.starts_with("/tmp/Glance-demo/") && std.sys.Fs.exists(p.path)?
+        assert !(std.sys.Fs.exists("$HOME/Pictures")?)
+
+        // Without any folder it takes no photo rather than one in the wrong place.
+        l.s.save_dir = ""
+        send(mut l, .Shutter)
+        perform_all(mut l, mut w, mut sh)
+        assert said(l) == "There is no folder to save photos in" && l.s.toast is .Some(t) && t.kind is .Failure
+        assert !l.s.capturing && l.s.photo_count() == 1 && std.sys.Fs.list("/tmp/Glance-demo")?.len() == 1
+        assert !(std.sys.Fs.exists("$HOME/Pictures")?)
+        assert demo_dir("/tmp/ada/") == "/tmp/ada/Glance-demo"
+    }
+}
+
+// ---- A kept folder that is not there ----
+
+test "a kept folder that is gone can be forgotten, from the gallery and from Quick Tools" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        keep_as_files(pictures(PHOTOS, 3))
+        for from_gallery in [true, false] {
+            let w = scene()
+            glance.prefs.store_save_dir(PREFS, .Some(SHOTS))?
+            let l = opened(mut sh)
+            assert l.s.save_dir == PHOTOS && !l.s.custom_save_dir && l.s.has_saved_pref && l.s.can_reset_folder()
+            send(mut l, if from_gallery { .OpenGallery } else { .TogglePopover { popover: .Tools } })
+            send(mut l, .ResetSaveFolder)
+            perform_all(mut l, mut w, mut sh)
+            assert !(std.sys.Fs.exists(PREFS)?) && !l.s.has_saved_pref && !l.s.can_reset_folder()
+            assert l.s.save_dir == PHOTOS && l.s.gallery.len() == 3 && said(l) == "Reset to Pictures/Glance"
+            l.cache.clear(mut sh)
+            // The next run has nothing to say about it.
+            l = opened(mut sh)
+            assert l.s.toast.is_none() && !l.s.can_reset_folder()
+            l.cache.clear(mut sh)
+        }
+    }
+}
+
+// ---- Damaged files ----
+
+test "a damaged newest photo leaves the dock to the next one that can be read" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        keep_as_files(pictures(PHOTOS, 12))
+        write_files(pictures(PHOTOS, 12))?
+        glance.camera.CameraFake.camera({ mut f => { f.damaged = [picture(PHOTOS, 12).path, picture(PHOTOS, 11).path] } })
+        let l = opened(mut sh)
+        assert l.s.thumb.is_some() && l.s.thumb_path == picture(PHOTOS, 10).path && check_owned(l, mut sh) == 1
+        // It is still the first in the gallery, which must not show the dock's picture for it.
+        assert l.s.gallery.len() == 12 && l.s.last_photo == .Some(picture(PHOTOS, 12))
+        send(mut l, .OpenGallery)
+        let _ = drain(mut l, mut w, mut sh)
+        assert l.s.selected_photo() == .Some(picture(PHOTOS, 12)) && l.s.gallery_preview.is_none()
+        assert l.s.gallery_thumb(picture(PHOTOS, 12).path).is_none() && l.s.gallery_thumb(picture(PHOTOS, 10).path).is_some()
+        // Deleting it leaves the dock alone.
+        let docked = l.s.thumb
+        for _ in 0..2 { send(mut l, .DeletePhoto) }
+        let _ = drain(mut l, mut w, mut sh)
+        assert l.s.thumb == docked && l.s.thumb_path == picture(PHOTOS, 10).path && l.s.last_photo == .Some(picture(PHOTOS, 11))
+        l.cache.clear(mut sh)
+
+        // Only so many are tried, and then the dock has none.
+        keep_as_files(pictures(PHOTOS, 12))
+        glance.camera.CameraFake.camera({ mut f => { f.load_error = .Some(glance.camera.CameraError.Invalid) } })
+        l = opened(mut sh)
+        assert l.s.thumb.is_none() && l.s.thumb_path == "" && loads().split(" ").len() == DOCK_TRIES && taken(mut sh) == 0
+    }
 }

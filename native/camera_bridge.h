@@ -63,7 +63,6 @@
 #define GLANCE_CAM_ZOOM_MAX       2.5f
 #define GLANCE_CAM_THUMB_EDGE_MIN 16u
 #define GLANCE_CAM_THUMB_EDGE_MAX 2048u
-#define GLANCE_CAM_SCAN_ITEMS_MAX 1024u
 #define GLANCE_CAM_DEMO_EDGE_MIN  16u
 #define GLANCE_CAM_DEMO_EDGE_MAX  4096u
 
@@ -213,16 +212,19 @@ int32_t glance_cam_trash_file(const uint8_t *path, size_t path_len);
 // from last to first. Counts regular files named .png, .jpg, .jpeg, .heic or .webp in any case; leaves
 // out hidden files, symbolic links, files whose header does not read as a picture, and files that iCloud
 // keeps only online, which would have to be downloaded. Reads headers only and never decodes a picture.
-// `max_items` is clamped to 1..SCAN_ITEMS_MAX. Returns the full length and writes only when `out_len`
-// holds it all; the folder can change between calls, so check the length again. 0 when there are no
-// pictures, or `dir` is missing, unreadable or not valid.
+// However many there are, `out_total` gets the number of them all, and `out` those from place `offset`
+// on, at most `limit`. Headers of the folder listed last are remembered, so that the next pages are quick.
+// Returns the full length and writes only when `out_len` holds it all; the folder can change between
+// calls, so check the length and the total again. 0 when there are no pictures from `offset` on; the total
+// is 0 too when there are none at all, or `dir` is missing, unreadable or not valid.
 //
 //   u32 count, then for each picture u64 size in bytes, u32 width, u32 height (as shown, after its EXIF
 //   orientation), u32 length, the path, u32 length, the file name, u32 length, the modification time in
 //   local time as "YYYY-MM-DD-HHMMSS"
 //
 // Numbers are little-endian and unaligned, texts UTF-8.
-size_t glance_cam_scan_folder(const uint8_t *dir, size_t dir_len, uint32_t max_items, uint8_t *out, size_t out_len);
+size_t glance_cam_scan_folder(const uint8_t *dir, size_t dir_len, uint32_t offset, uint32_t limit,
+                              uint32_t *out_total, uint8_t *out, size_t out_len);
 // Decodes a picture file, turned upright, as tight, top-down sRGB RGBA8 with straight alpha for
 // ui.Window.upload_image. Sized as copy_thumb_rgba is: the longer side at most max_edge (clamped to
 // THUMB_EDGE_MIN..MAX), never scaled up, and max_edge * max_edge * 4 bytes always enough.

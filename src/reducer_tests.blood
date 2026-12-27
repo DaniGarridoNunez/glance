@@ -18,16 +18,30 @@ fn numbered(n: u64) -> glance.CapturedPhoto {
 }
 
 /// The report that `photo` is in the Trash.
-fn gone(photo: glance.CapturedPhoto, dock_thumb: Option<glance.Thumb>) -> glance.Msg { .PhotoDeleted { path: photo.path.clone(), dock_thumb } }
+fn gone(photo: glance.CapturedPhoto, dock_thumb: Option<glance.Thumb>) -> glance.Msg { .PhotoDeleted { path: photo.path.clone(), dock_thumb: docked(dock_thumb) } }
+
+fn docked(texture: Option<glance.Thumb>) -> Option<glance.GalleryThumb> {
+    if texture is .Some(thumb) { .Some(glance.GalleryThumb { path: "/p/docked.jpg", thumb }) } else { .None }
+}
+
+/// The report that a folder of `total` photos was listed, from the newest on.
+fn listed(photos: Vec<glance.CapturedPhoto>, total: u64) -> glance.Msg {
+    .GalleryLoaded { photos: photos.clone(), total, dock_thumb: if photos.is_empty() { .None } else { docked(.Some(thumb(1))) }, preview: .None, thumbs: [] }
+}
 
 fn thumb(image: u32) -> glance.Thumb { glance.Thumb { image, width: 4, height: 3 } }
+
+/// Photos `newest`, `newest - 1` and so on, `count` of them.
+fn numbers(newest: u64, count: u64) -> Vec<glance.CapturedPhoto> {
+    let photos: Vec<glance.CapturedPhoto> = []
+    for i in 0..count { photos.push(numbered(newest - i)) }
+    photos
+}
 
 /// `live()` with the `count` photos of a folder, newest first: `count`, ..., 2, 1.
 fn with_photos(count: u64) -> glance.AppState {
     let s = live()
-    let photos: Vec<glance.CapturedPhoto> = []
-    for i in 0..count { photos.push(numbered(count - i)) }
-    let _ = send(mut s, .GalleryLoaded { photos, dock_thumb: if count > 0 { .Some(thumb(1)) } else { .None }, preview: .None, thumbs: [] })
+    let _ = send(mut s, listed(numbers(count, count), count))
     s
 }
 
@@ -48,8 +62,10 @@ fn names(s: glance.AppState) -> Vec<str> {
 /// The name of the photo that the actions are about, or "".
 fn selected(s: glance.AppState) -> str { if s.selected_photo() is .Some(p) { p.file_name.clone() } else { "" } }
 
-fn synced(path: str, mode: glance.GalleryViewMode, center_index: u64) -> glance.SideEffect {
-    .SyncGalleryTextures { selected_path: if path.is_empty() { .None } else { .Some(path.clone()) }, mode, center_index }
+/// Whether `work` only loads textures, which will be of the photo at `path`, photo `index`, in `mode`.
+fn syncs(work: Vec<glance.SideEffect>, s: glance.AppState, path: str, mode: glance.GalleryViewMode, index: u64) -> bool {
+    let chosen = if s.selected_photo() is .Some(p) { p.path.clone() } else { "" }
+    work == [.SyncGalleryTextures] && chosen == path && s.gallery_mode == mode && s.gallery_index == index
 }
 
 fn camera(name: str) -> glance.CameraDevice { glance.CameraDevice { id: "id-$name", name: name.clone() } }
@@ -790,7 +806,7 @@ test "a saved photo keeps the camera in view, then opens, acts and is deleted" {
     s.popover = .Tools
     let _ = send(mut s, .OpenGallery)
     assert s.gallery_open && s.popover == .None
-    assert send(mut s, gone(photo(), .None)) == [synced("", .Viewer, 0)]
+    assert syncs(send(mut s, gone(photo(), .None)), s, "", .Viewer, 0)
     assert s.last_photo.is_none() && s.thumb.is_none() && s.gallery.is_empty() && s.gallery_open
     assert toast_text(s) == "Moved to Trash"
 }
@@ -804,7 +820,7 @@ test "deleting takes two presses in a row" {
     let others: Vec<glance.Msg> = [
         .CopyPhoto, .RevealPhoto, .SavePhotoAs, .CloseGallery, .OpenGallery, .Escape, .ToggleShortcuts
         .GalleryPrev, .GalleryNext, .SelectGalleryPhoto { index: 0 }, .SelectGalleryPhoto { index: 9 }, .SetGalleryMode { mode: .Grid }
-        .ChooseSaveFolder, .ResetSaveFolder, .RevealSaveFolder
+        .LoadMoreGallery, .ChooseSaveFolder, .ResetSaveFolder, .RevealSaveFolder
     ]
     for m in move others {
         s.confirm_delete = true
@@ -855,7 +871,7 @@ test "the gallery opens on the newest photo, however many there are" {
         s.shortcuts_open = true
         s.confirm_delete = true
         let path = if count > 0 { "/p/$count.jpg" } else { "" }
-        assert send(mut s, .OpenGallery) == [synced(path, .Viewer, 0)]
+        assert syncs(send(mut s, .OpenGallery), s, path, .Viewer, 0)
         assert s.gallery_open && s.gallery_index == 0 && s.popover == .None && !s.shortcuts_open && !s.confirm_delete
     }
     // Opening it again starts over, but not while it is open.
@@ -875,17 +891,17 @@ test "the gallery opens over an edited timer and a countdown" {
     let _ = send(mut s, .OpenGallery)
     assert s.timer_draft == glance.TimerDraft {}
     s = counting(.Sec5)
-    assert send(mut s, .OpenGallery) == [aligned(), synced("", .Viewer, 0)]
+    assert send(mut s, .OpenGallery) == [aligned(), .SyncGalleryTextures]
     assert s.countdown.is_none() && s.gallery_open && !takes_photo(at(mut s, 9000))
 }
 
 test "the gallery steps through its photos and stops at both ends" {
     let s = browsing(3, 0)
     assert send(mut s, .GalleryPrev).is_empty() && s.gallery_index == 0
-    assert send(mut s, .GalleryNext) == [synced("/p/2.jpg", .Viewer, 1)]
-    assert send(mut s, .GalleryNext) == [synced("/p/1.jpg", .Viewer, 2)]
+    assert syncs(send(mut s, .GalleryNext), s, "/p/2.jpg", .Viewer, 1)
+    assert syncs(send(mut s, .GalleryNext), s, "/p/1.jpg", .Viewer, 2)
     assert send(mut s, .GalleryNext).is_empty() && s.gallery_index == 2
-    assert send(mut s, .GalleryPrev) == [synced("/p/2.jpg", .Viewer, 1)]
+    assert syncs(send(mut s, .GalleryPrev), s, "/p/2.jpg", .Viewer, 1)
     assert selected(s) == "2.jpg"
     let _ = send(mut s, .CloseGallery)
     assert send(mut s, .GalleryNext).is_empty() && send(mut s, .GalleryPrev).is_empty() && s.gallery_index == 1
@@ -895,11 +911,11 @@ test "the gallery steps through its photos and stops at both ends" {
 
 test "a photo in the grid opens in the viewer" {
     let s = browsing(3, 0)
-    assert send(mut s, .SetGalleryMode { mode: .Grid }) == [synced("/p/3.jpg", .Grid, 0)]
+    assert syncs(send(mut s, .SetGalleryMode { mode: .Grid }), s, "/p/3.jpg", .Grid, 0)
     assert s.gallery_mode == .Grid
     assert send(mut s, .SelectGalleryPhoto { index: 3 }).is_empty()
     assert s.gallery_mode == .Grid && s.gallery_index == 0
-    assert send(mut s, .SelectGalleryPhoto { index: 2 }) == [synced("/p/1.jpg", .Viewer, 2)]
+    assert syncs(send(mut s, .SelectGalleryPhoto { index: 2 }), s, "/p/1.jpg", .Viewer, 2)
     assert s.gallery_mode == .Viewer && s.gallery_index == 2
 }
 
@@ -932,39 +948,39 @@ test "a new photo goes first, once" {
     assert names(s) == ["2.jpg", "3.jpg", "1.jpg"] && s.last_photo == .Some(numbered(2))
 }
 
-test "the gallery keeps only the newest photos" {
-    let most = glance.MAX_GALLERY_ITEMS.to_u64()
-    let s = with_photos(most)
-    let _ = send(mut s, .PhotoSaved { photo: numbered(most + 1), thumb: .None })
-    assert s.gallery.len() == most
-    assert s.gallery[0] == numbered(most + 1) && s.gallery[most - 1] == numbered(2)
+test "a new photo pushes no old one out" {
+    let s = with_photos(glance.GALLERY_PAGE)
+    let _ = send(mut s, .PhotoSaved { photo: numbered(257), thumb: .Some(thumb(7)) })
+    assert s.gallery == numbers(257, 257) && s.gallery_total == 257 && s.thumb_path == "/p/257.jpg"
+    let _ = send(mut s, .PhotoSaved { photo: numbered(258), thumb: .None })
+    assert s.thumb_path == ""
 }
 
 test "a photo that arrives in the open gallery does not move the one looked at" {
     let s = browsing(3, 1)
     s.confirm_delete = true
-    assert send(mut s, .PhotoSaved { photo: numbered(4), thumb: .None }) == [synced("/p/2.jpg", .Viewer, 2)]
+    assert syncs(send(mut s, .PhotoSaved { photo: numbered(4), thumb: .None }), s, "/p/2.jpg", .Viewer, 2)
     assert selected(s) == "2.jpg" && !s.confirm_delete
     // On the newest it stays with the newest.
     s = browsing(3, 0)
-    assert send(mut s, .PhotoSaved { photo: numbered(4), thumb: .None }) == [synced("/p/4.jpg", .Viewer, 0)]
+    assert syncs(send(mut s, .PhotoSaved { photo: numbered(4), thumb: .None }), s, "/p/4.jpg", .Viewer, 0)
 }
 
 test "deleting selects the next photo, or the last one left" {
     let s = browsing(4, 1)
     s.gallery_preview = .Some(thumb(9))
     s.confirm_delete = true
-    assert send(mut s, gone(numbered(3), .Some(thumb(1)))) == [synced("/p/2.jpg", .Viewer, 1)]
+    assert syncs(send(mut s, gone(numbered(3), .Some(thumb(1)))), s, "/p/2.jpg", .Viewer, 1)
     assert names(s) == ["4.jpg", "2.jpg", "1.jpg"] && s.gallery_open && !s.confirm_delete
     assert s.gallery_preview.is_none() && s.thumb == .Some(thumb(1)) && s.last_photo == .Some(numbered(4))
     assert s.toast is .Some(t) && t.message == "Moved to Trash" && t.kind is .Info
 
     let _ = send(mut s, .GalleryNext)
-    assert send(mut s, gone(numbered(1), .Some(thumb(1)))) == [synced("/p/2.jpg", .Viewer, 1)]
+    assert syncs(send(mut s, gone(numbered(1), .Some(thumb(1)))), s, "/p/2.jpg", .Viewer, 1)
     let _ = send(mut s, .GalleryPrev)
-    assert send(mut s, gone(numbered(4), .Some(thumb(2)))) == [synced("/p/2.jpg", .Viewer, 0)]
+    assert syncs(send(mut s, gone(numbered(4), .Some(thumb(2)))), s, "/p/2.jpg", .Viewer, 0)
     assert s.last_photo == .Some(numbered(2)) && s.thumb == .Some(thumb(2))
-    assert send(mut s, gone(numbered(2), .None)) == [synced("", .Viewer, 0)]
+    assert syncs(send(mut s, gone(numbered(2), .None)), s, "", .Viewer, 0)
     assert s.gallery.is_empty() && s.gallery_index == 0 && s.last_photo.is_none() && s.thumb.is_none() && s.gallery_open
 }
 
@@ -977,7 +993,7 @@ test "moving on before the photo is in the Trash deletes that photo and no other
         let _ = send(mut s, if forward { .GalleryNext } else { .GalleryPrev })
         let on = if forward { "2.jpg" } else { "4.jpg" }
         assert selected(s) == on
-        assert send(mut s, gone(numbered(3), .Some(thumb(1)))) == [synced("/p/$on", .Viewer, if forward { 1 } else { 0 })]
+        assert syncs(send(mut s, gone(numbered(3), .Some(thumb(1)))), s, "/p/$on", .Viewer, if forward { 1 } else { 0 })
         assert names(s) == ["4.jpg", "2.jpg", "1.jpg"] && selected(s) == on
     }
     // A photo that is not listed takes none with it.
@@ -989,7 +1005,7 @@ test "moving on before the photo is in the Trash deletes that photo and no other
 test "deleting with the gallery closed drops the newest photo" {
     let s = browsing(3, 2)
     let _ = send(mut s, .CloseGallery)
-    assert send(mut s, gone(numbered(3), .Some(thumb(2)))) == [synced("/p/2.jpg", .Viewer, 1)]
+    assert syncs(send(mut s, gone(numbered(3), .Some(thumb(2)))), s, "/p/2.jpg", .Viewer, 1)
     assert names(s) == ["2.jpg", "1.jpg"] && s.last_photo == .Some(numbered(2)) && s.thumb == .Some(thumb(2)) && !s.gallery_open
 }
 
@@ -997,17 +1013,22 @@ test "a listed folder replaces the photos and their textures" {
     let s = browsing(5, 1)
     s.confirm_delete = true
     let small = glance.GalleryThumb { path: "/p/8.jpg", thumb: thumb(4) }
-    assert send(mut s, .GalleryLoaded { photos: [numbered(9), numbered(8)], dock_thumb: .Some(thumb(2)), preview: .Some(thumb(3)), thumbs: [small.clone()] }).is_empty()
-    assert names(s) == ["9.jpg", "8.jpg"] && s.last_photo == .Some(numbered(9)) && s.gallery_index == 1 && !s.confirm_delete
+    assert send(mut s, .GalleryLoaded { photos: [numbered(9), numbered(8)], total: 2, dock_thumb: docked(.Some(thumb(2))), preview: .Some(thumb(3)), thumbs: [small.clone()] }).is_empty()
+    assert names(s) == ["9.jpg", "8.jpg"] && s.last_photo == .Some(numbered(9)) && s.gallery_index == 0 && !s.confirm_delete
+    assert s.gallery_total == 2 && s.thumb_path == "/p/docked.jpg"
     assert s.thumb == .Some(thumb(2)) && s.gallery_preview == .Some(thumb(3)) && s.gallery_thumbs == [small]
 
     let _ = send(mut s, .GalleryTexturesUpdated { preview: .Some(thumb(5)), thumbs: [] })
     assert s.gallery_preview == .Some(thumb(5)) && s.gallery_thumbs.is_empty() && s.thumb == .Some(thumb(2))
 
-    let _ = send(mut s, .GalleryLoaded { photos: [numbered(9)], dock_thumb: .None, preview: .None, thumbs: [] })
+    // Listed again with a newer photo, the one looked at stays selected, wherever it is now.
+    let _ = send(mut s, .GalleryNext)
+    let _ = send(mut s, listed(numbers(12, 6), 6))
+    assert selected(s) == "8.jpg" && s.gallery_index == 4
+    let _ = send(mut s, listed([numbered(9)], 1))
     assert s.gallery_index == 0
-    let _ = send(mut s, .GalleryLoaded { photos: [], dock_thumb: .None, preview: .None, thumbs: [] })
-    assert s.gallery_index == 0 && s.last_photo.is_none() && s.thumb.is_none() && s.gallery_open
+    let _ = send(mut s, listed([], 0))
+    assert s.gallery_index == 0 && s.gallery_total == 0 && s.last_photo.is_none() && s.thumb.is_none() && s.gallery_open
 }
 
 // ---- Where photos go ----
@@ -1027,21 +1048,123 @@ test "the folder is chosen, reset and shown, never during a countdown" {
 
 test "a new folder is noted, and looked at from its newest photo" {
     let s = browsing(5, 3)
-    assert send(mut s, .SaveDirLoaded { dir: "/v/Shots", default_dir: "/d", display: "/v/Shots", custom: true }).is_empty()
-    assert s.save_dir == "/v/Shots" && s.default_save_dir == "/d" && s.save_dir_display == "/v/Shots" && s.custom_save_dir
+    assert send(mut s, .SaveDirLoaded { dir: "/v/Shots", default_dir: "/d", display: "/v/Shots", custom: true, saved_pref: true }).is_empty()
+    assert s.save_dir == "/v/Shots" && s.default_save_dir == "/d" && s.save_dir_display == "/v/Shots" && s.custom_save_dir && s.has_saved_pref
     assert s.gallery_index == 0
     // The same folder again keeps the place.
     let _ = send(mut s, .SelectGalleryPhoto { index: 2 })
-    let _ = send(mut s, .SaveDirLoaded { dir: "/v/Shots", default_dir: "/d", display: "/v/Shots", custom: true })
+    let _ = send(mut s, .SaveDirLoaded { dir: "/v/Shots", default_dir: "/d", display: "/v/Shots", custom: true, saved_pref: true })
     assert s.gallery_index == 2
-    let _ = send(mut s, .SaveDirLoaded { dir: "/d", default_dir: "/d", display: "~/d", custom: false })
-    assert s.save_dir == "/d" && s.save_dir_display == "~/d" && !s.custom_save_dir
+    let _ = send(mut s, .SaveDirLoaded { dir: "/d", default_dir: "/d", display: "~/d", custom: false, saved_pref: false })
+    assert s.save_dir == "/d" && s.save_dir_display == "~/d" && !s.custom_save_dir && !s.can_reset_folder()
+    // Kept, but not there: the default is in use, and there is still something to reset.
+    let _ = send(mut s, .SaveDirLoaded { dir: "/d", default_dir: "/d", display: "~/d", custom: false, saved_pref: true })
+    assert !s.custom_save_dir && s.has_saved_pref && s.can_reset_folder()
+}
+
+// ---- Folders that change while one browses ----
+
+/// Everything asked for by several messages of one turn, before any of it is done.
+fn batch(mut s: glance.AppState, move msgs: Vec<glance.Msg>) -> Vec<glance.SideEffect> {
+    let _ = take_effects(mut s)
+    for m in move msgs { update(mut s, move m) }
+    take_effects(mut s)
+}
+
+fn new_folder() -> glance.Msg { .SaveDirLoaded { dir: "/v/Shots", default_dir: "/d", display: "/v/Shots", custom: true, saved_pref: true } }
+
+test "a new folder takes back what was asked for the old one, and nothing of it stays selected" {
+    // To a smaller folder and to a larger one.
+    for count in [0u64, 1, 9] {
+        let s = browsing(5, 0)
+        s.gallery_total = 300
+        let _ = take_effects(mut s)
+        update(mut s, .ToggleMute)
+        update(mut s, .GalleryNext)
+        update(mut s, .GalleryNext)
+        assert s.gallery_index == 2 && s.effects.contains(.SyncGalleryTextures) && s.effects.contains(.LoadMoreGallery { offset: 5 })
+        update(mut s, new_folder())
+        update(mut s, listed(numbers(20, count), count))
+        // The rest of the work is left alone.
+        assert take_effects(mut s) == [aligned()]
+        assert s.gallery_index == 0 && s.gallery.len() == count && s.gallery_total == count && s.gallery_preview.is_none()
+        assert selected(s) == if count > 0 { "20.jpg" } else { "" }
+    }
+}
+
+test "textures wanted around a change of folder are loaded after it, once" {
+    let s = browsing(5, 0)
+    let choose: glance.SideEffect = .ChooseSaveFolder { current_dir: "" }
+    // Before the window opens, after it, and both. Cancelled, the photo moved to still needs its textures.
+    assert batch(mut s, [.GalleryNext, .GalleryNext, .ChooseSaveFolder]) == [choose.clone(), .SyncGalleryTextures]
+    assert batch(mut s, [.ChooseSaveFolder, .GalleryPrev]) == [choose.clone(), .SyncGalleryTextures]
+    assert batch(mut s, [.GalleryNext, .ResetSaveFolder]) == [.ResetSaveFolder, .SyncGalleryTextures]
+    assert batch(mut s, [.ChooseSaveFolder]) == [choose]
+    s.gallery_total = 300
+    assert batch(mut s, [.LoadMoreGallery, .ResetSaveFolder]) == [.ResetSaveFolder]
+}
+
+// ---- Folders of more than a page ----
+
+/// The gallery, open on photo `index` of the first page of `total`.
+fn paging(total: u64, index: u64) -> glance.AppState {
+    let s = live()
+    let _ = send(mut s, listed(numbers(total, glance.GALLERY_PAGE), total))
+    let _ = send(mut s, .OpenGallery)
+    s.gallery_index = index
+    s
+}
+
+test "the gallery asks for the next page near its end, once, and goes on" {
+    let more: glance.SideEffect = .LoadMoreGallery { offset: 256 }
+    let s = paging(412, 0)
+    assert s.photo_count() == 412 && send(mut s, .GalleryNext) == [.SyncGalleryTextures]
+    s = paging(412, 256 - glance.GALLERY_AHEAD - 2)
+    assert send(mut s, .GalleryNext) == [.SyncGalleryTextures]
+    assert send(mut s, .GalleryNext) == [.SyncGalleryTextures, more.clone()]
+    // Several steps in one turn ask for one page.
+    assert batch(mut s, [.GalleryNext, .GalleryNext, .LoadMoreGallery]).filter({ e => e == more }).len() == 1
+    // On the last one listed it asks again rather than stop, in case the page before did not come.
+    s = paging(412, 255)
+    assert send(mut s, .GalleryNext) == [more.clone()] && s.gallery_index == 255
+    assert send(mut s, .GalleryPageLoaded { photos: numbers(156, 156) }).is_empty()
+    assert s.gallery == numbers(412, 412) && s.gallery_total == 412 && s.gallery_index == 255
+    assert send(mut s, .GalleryNext) == [.SyncGalleryTextures] && selected(s) == "156.jpg"
+    // Everything is listed now.
+    s.gallery_index = 411
+    assert send(mut s, .GalleryNext).is_empty() && send(mut s, .LoadMoreGallery).is_empty()
+}
+
+test "Load more asks for a page only in the open gallery, and takes the question about deleting back" {
+    let s = paging(300, 0)
+    s.confirm_delete = true
+    assert send(mut s, .LoadMoreGallery) == [.LoadMoreGallery { offset: 256 }] && !s.confirm_delete
+    let _ = send(mut s, .CloseGallery)
+    assert send(mut s, .LoadMoreGallery).is_empty()
+}
+
+test "a photo deleted or taken is counted, and an older one fills its place" {
+    let s = paging(300, 10)
+    assert send(mut s, gone(numbered(290), .Some(thumb(1)))) == [.SyncGalleryTextures, .LoadMoreGallery { offset: 255 }]
+    assert s.photo_count() == 299 && s.gallery.len() == 255 && selected(s) == "289.jpg"
+    assert send(mut s, .GalleryPageLoaded { photos: [numbered(44)] }).is_empty()
+    assert s.gallery.len() == 256 && s.gallery[255] == numbered(44) && s.photo_count() == 299
+    // One that is not listed changes nothing, and a whole list needs no filling.
+    assert send(mut s, gone(numbered(3000), .Some(thumb(1)))) == [.SyncGalleryTextures] && s.photo_count() == 299
+    let _ = send(mut s, .CloseGallery)
+    let _ = send(mut s, .PhotoSaved { photo: numbered(301), thumb: .None })
+    assert s.photo_count() == 300 && s.gallery.len() == 257 && s.gallery[256] == numbered(44)
+    // The same photo again is not another one.
+    let _ = send(mut s, .PhotoSaved { photo: numbered(301), thumb: .None })
+    assert s.photo_count() == 300
+    let few = browsing(3, 0)
+    assert send(mut few, gone(numbered(3), .Some(thumb(1)))) == [.SyncGalleryTextures] && few.photo_count() == 2
 }
 
 // ---- Any sequence ----
 
 fn any_msg(mut random: std.Tape, now_ns: u64) -> glance.Msg {
-    match random.pick(33) {
+    match random.pick(35) {
         0 | 1 | 2 | 3 => .Tick { now_ns: now_ns + random.pick(4_000_000_000) }
         4 => .Shutter
         5 => .SetZoom { zoom: random.int_span(-500, 500).to_f32() / 100.0 }
@@ -1073,8 +1196,10 @@ fn any_msg(mut random: std.Tape, now_ns: u64) -> glance.Msg {
         31 => {
             let photos: Vec<glance.CapturedPhoto> = []
             for n in 0..random.pick(7) { photos.push(numbered(20 + n)) }
-            .GalleryLoaded { photos, dock_thumb: .None, preview: .None, thumbs: [] }
+            listed(photos, photos.len() + random.pick(3))
         }
+        32 => .LoadMoreGallery
+        33 => .GalleryPageLoaded { photos: [numbered(1000 + now_ns % 1_000_003)] }
         _ => .NextCamera
     }
 }
@@ -1086,6 +1211,8 @@ test "no sequence of messages breaks the state" (seed: u64, mut random: std.Tape
     for _i in 0..60 {
         let before = s.now_ns
         let msg = any_msg(mut random, before)
+        // A page only ever follows photos already listed.
+        if msg is .GalleryPageLoaded && s.gallery.is_empty() { continue }
         let work = send(mut s, move msg)
         assert s.now_ns >= before
         assert s.zoom >= glance.ZOOM_MIN && s.zoom <= glance.ZOOM_MAX
@@ -1100,11 +1227,11 @@ test "no sequence of messages breaks the state" (seed: u64, mut random: std.Tape
         assert !s.shortcuts_open || s.popover == .None
         assert !takes_photo(work) || s.capturing
         assert if s.gallery.is_empty() { s.gallery_index == 0 } else { s.gallery_index < s.gallery.len() }
-        assert s.last_photo == newest(s)
+        assert s.last_photo == newest(s) && s.gallery_total >= s.gallery.len()
         assert !s.dock_minimized || s.popover == .None
         for effect in work {
-            // Whatever is loaded or deleted is what is selected.
-            if effect is .SyncGalleryTextures { selected_path, center_index, .. } { assert selected_path == path_of(s) && center_index == s.gallery_index }
+            if effect is .LoadMoreGallery { offset } { assert offset == s.gallery.len() && offset < s.gallery_total }
+            // Whatever is deleted is what is selected.
             if effect is .DeletePhoto { path } { assert path_of(s) == .Some(path.clone()) }
         }
         if s.muted { assert !work.contains(.PlayShutter) && !work.contains(.PlayTick) }

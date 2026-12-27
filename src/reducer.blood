@@ -136,19 +136,25 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
         }
         .GalleryNext => {
             s.confirm_delete = false
-            if s.gallery_open && s.gallery_index + 1 < s.gallery.len() { show_photo(mut s, s.gallery_index + 1) }
+            if s.gallery_open {
+                if s.gallery_index + 1 < s.gallery.len() { show_photo(mut s, s.gallery_index + 1) } else { request_more(mut s) }
+            }
+        }
+        .LoadMoreGallery => {
+            s.confirm_delete = false
+            if s.gallery_open { request_more(mut s) }
         }
 
         .ChooseSaveFolder => {
             s.confirm_delete = false
             // Like the save window, it holds everything else up.
             cancel_countdown(mut s)
-            s.effects.push(.ChooseSaveFolder { current_dir: s.save_dir.clone() })
+            change_folder(mut s, .ChooseSaveFolder { current_dir: s.save_dir.clone() })
         }
         .ResetSaveFolder => {
             s.confirm_delete = false
             cancel_countdown(mut s)
-            s.effects.push(.ResetSaveFolder)
+            change_folder(mut s, .ResetSaveFolder)
         }
         .RevealSaveFolder => {
             s.confirm_delete = false
@@ -198,6 +204,7 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
             toast(mut s, "Saved ${photo.file_name}", .Success)
             s.last_photo = .Some(photo.clone())
             s.thumb = thumb
+            s.thumb_path = if thumb.is_some() { photo.path.clone() } else { "" }
             add_photo(mut s, move photo)
         }
         .PhotoFailed { message } => {
@@ -205,26 +212,35 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
             toast(mut s, move message, .Failure)
         }
         .PhotoDeleted { path, dock_thumb } => {
-            s.thumb = dock_thumb
+            set_dock(mut s, move dock_thumb)
             forget_photo(mut s, path)
             info(mut s, "Moved to Trash")
         }
-        .SaveDirLoaded { dir, default_dir, display, custom } => {
+        .SaveDirLoaded { dir, default_dir, display, custom, saved_pref } => {
             // A place in the old folder's list means nothing in the new one's.
             if dir != s.save_dir { s.gallery_index = 0 }
+            let _ = drop_gallery_work(mut s)
             s.save_dir = move dir
             s.default_save_dir = move default_dir
             s.save_dir_display = move display
             s.custom_save_dir = custom
+            s.has_saved_pref = saved_pref
         }
-        .GalleryLoaded { photos, dock_thumb, preview, thumbs } => {
+        .GalleryLoaded { photos, total, dock_thumb, preview, thumbs } => {
+            let looking_at = if s.gallery_index < s.gallery.len() { s.gallery[s.gallery_index].path.clone() } else { "" }
+            let _ = drop_gallery_work(mut s)
             s.gallery = move photos
+            s.gallery_total = std.num.max<u64>(total, s.gallery.len())
+            s.gallery_index = place_of(s, looking_at) ?? 0
             s.last_photo = newest(s)
-            s.thumb = dock_thumb
+            set_dock(mut s, move dock_thumb)
             s.gallery_preview = preview
             s.gallery_thumbs = move thumbs
-            if s.gallery_index >= s.gallery.len() { s.gallery_index = 0 }
             s.confirm_delete = false
+        }
+        .GalleryPageLoaded { photos } => {
+            for p in photos { s.gallery.push(p.clone()) }
+            s.gallery_total = s.photo_count()
         }
         .GalleryTexturesUpdated { preview, thumbs } => {
             s.gallery_preview = preview
@@ -489,15 +505,48 @@ fn close_gallery(mut s: glance.AppState) {
     s.last_activity_ns = s.now_ns
 }
 
+/// Selects photo `index`. Near the end of the list it asks for more, so that one can keep going.
 fn show_photo(mut s: glance.AppState, index: u64) {
     s.gallery_index = index
     sync_gallery(mut s)
+    if index + glance.GALLERY_AHEAD >= s.gallery.len() { request_more(mut s) }
 }
 
-/// Asks for the textures of what the gallery shows now.
-fn sync_gallery(mut s: glance.AppState) {
-    let selected_path: Option<str> = if s.selected_photo() is .Some(p) { .Some(p.path.clone()) } else { .None }
-    s.effects.push(.SyncGalleryTextures { selected_path, mode: s.gallery_mode, center_index: s.gallery_index })
+/// Asks for the textures of what the gallery shows.
+fn sync_gallery(mut s: glance.AppState) { s.effects.push(.SyncGalleryTextures) }
+
+/// Asks, once, for the photos after those listed, if there are any.
+fn request_more(mut s: glance.AppState) {
+    let offset = s.gallery.len()
+    if offset >= s.gallery_total { return }
+    s.effects.retain({ e => !(e is .LoadMoreGallery) })
+    s.effects.push(.LoadMoreGallery { offset })
+}
+
+/// Takes back what was asked for the gallery as it was. Whether its textures were among that.
+fn drop_gallery_work(mut s: glance.AppState) -> bool {
+    let synced = s.effects.contains(.SyncGalleryTextures)
+    s.effects.retain({ e => !(e is .SyncGalleryTextures | .LoadMoreGallery) })
+    synced
+}
+
+/// Asks for `work`, which may bring another folder. Textures wanted before are loaded after it, for the photo
+/// selected by then: nobody may have changed the folder in the end.
+fn change_folder(mut s: glance.AppState, move work: glance.SideEffect) {
+    let synced = drop_gallery_work(mut s)
+    s.effects.push(move work)
+    if synced { sync_gallery(mut s) }
+}
+
+fn set_dock(mut s: glance.AppState, move dock: Option<glance.GalleryThumb>) {
+    s.thumb = if dock is .Some(d) { .Some(d.thumb) } else { .None }
+    s.thumb_path = if dock is .Some(d) { d.path.clone() } else { "" }
+}
+
+/// Where the photo at `path` is in the gallery.
+fn place_of(s: glance.AppState, path: str) -> Option<u64> {
+    for i in 0..s.gallery.len() { if s.gallery[i].path == path { return .Some(i) } }
+    .None
 }
 
 fn newest(s: glance.AppState) -> Option<glance.CapturedPhoto> {
@@ -507,25 +556,20 @@ fn newest(s: glance.AppState) -> Option<glance.CapturedPhoto> {
 /// Puts a new photo first. Someone looking at an older one keeps looking at it.
 fn add_photo(mut s: glance.AppState, move photo: glance.CapturedPhoto) {
     let looking_at: Option<str> = if s.gallery_open && s.gallery_index > 0 && s.selected_photo() is .Some(p) { .Some(p.path.clone()) } else { .None }
+    if place_of(s, photo.path).is_none() { s.gallery_total = s.photo_count() + 1 }
     let list: Vec<glance.CapturedPhoto> = [photo.clone()]
-    for p in s.gallery {
-        if list.len() < glance.MAX_GALLERY_ITEMS.to_u64() && p.path != photo.path { list.push(p.clone()) }
-    }
+    for p in s.gallery { if p.path != photo.path { list.push(p.clone()) } }
     s.gallery = move list
-    s.gallery_index = 0
-    if looking_at is .Some(path) {
-        for i in 0..s.gallery.len() { if s.gallery[i].path == path { s.gallery_index = i } }
-    }
+    s.gallery_index = if looking_at is .Some(path) { place_of(s, path) ?? 0 } else { 0 }
     if s.gallery_open { sync_gallery(mut s) }
 }
 
 /// Drops the photo at `path`, which is in the Trash now. Someone looking at another one keeps looking at
-/// it; if it was the one selected, the one after it is next.
+/// it; if it was the one selected, the one after it is next. An older photo, not listed yet, fills the page.
 fn forget_photo(mut s: glance.AppState, path: str) {
-    for i in 0..s.gallery.len() {
-        if s.gallery[i].path != path { continue }
+    if place_of(s, path) is .Some(i) {
         if i < s.gallery_index { s.gallery_index -= 1 }
-        break
+        s.gallery_total = s.photo_count() - 1
     }
     s.gallery.retain({ p => p.path != path })
     if s.gallery_index >= s.gallery.len() { s.gallery_index = s.gallery.len().saturating_sub(1) }
@@ -533,6 +577,7 @@ fn forget_photo(mut s: glance.AppState, path: str) {
     s.confirm_delete = false
     s.gallery_preview = .None
     sync_gallery(mut s)
+    if s.gallery.len() % glance.GALLERY_PAGE != 0 || s.gallery.is_empty() { request_more(mut s) }
 }
 
 // ---- Interface ----

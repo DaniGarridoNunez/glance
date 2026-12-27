@@ -69,6 +69,7 @@ fn name(msg: glance.Msg) -> str {
         .SelectGalleryPhoto(index) => "SelectGalleryPhoto $index"
         .GalleryPrev => "GalleryPrev"
         .GalleryNext => "GalleryNext"
+        .LoadMoreGallery => "LoadMoreGallery"
         .ChooseSaveFolder => "ChooseSaveFolder"
         .ResetSaveFolder => "ResetSaveFolder"
         .RevealSaveFolder => "RevealSaveFolder"
@@ -115,8 +116,10 @@ fn with_gallery(n: u64, index: u64) -> glance.AppState {
         })
         if i % 3 != 2 { s.gallery_thumbs.push(glance.GalleryThumb { path, thumb: glance.Thumb { image: 20 + i.to_u32(), width: 192, height: 108 } }) }
     }
+    s.gallery_total = n
     if n > 0 {
         s.last_photo = .Some(s.gallery[0].clone())
+        s.thumb_path = s.gallery[0].path.clone()
         s.thumb = .Some(glance.Thumb { image: 7, width: 1024, height: 576 })
         s.gallery_preview = .Some(glance.Thumb { image: 8, width: 1024, height: 576 })
     }
@@ -1217,16 +1220,156 @@ test "long lines lose their middle or end, and paths their first folders" {
     assert fitted("abc", 0.0, .Middle) == "…"
 }
 
-test "the shortcuts sheet names every key, the version and the folder" {
+/// The gallery on photo `index` of the first `n` listed out of `total`.
+fn with_page(n: u64, total: u64, index: u64) -> glance.AppState {
+    let s = with_gallery(n, index)
+    s.gallery_total = total
+    s
+}
+
+test "the counter, the dock and the arrows count photos not listed yet" {
+    assert gallery_count(with_page(256, 412, 0), false) == "1 of 412" && gallery_count(with_page(256, 412, 0), true) == "412 photos"
+    let next = SHEET.child("stage").child("next")
+    for size in SIZES {
+        // The last one listed is not the last one there is.
+        assert clicked_at(with_page(12, 412, 11), size.0, size.1, next) == [name(.GalleryNext)]
+        assert clicked_at(with_page(12, 12, 11), size.0, size.1, next).is_empty()
+        let s = with_page(12, 412, 0)
+        s.gallery_open = false
+        let scene = show(Probe { s }, size.0, size.1)
+        assert scene.rect_of(dock_key("thumb", size.0 >= FULL_MIN_W).child("corner").child("count").child("label")).is_some()
+    }
+}
+
+test "Load more stands under the last photo of the grid while there are more" {
+    let load = SHEET.child("grid").child("more").child("load")
+    for size in SIZES {
+        let (w, h) = size
+        let p = Probe { s: with_page(12, 67_890, 0) }
+        p.s.gallery_mode = .Grid
+        p.s.has_saved_pref = true
+        check_everywhere("grid of many", p.s)
+        let scene = show(p, w, h)
+        scene.input_with(mut p, .Wheel { x: w * 0.5, y: h * 0.6, dy: 50_000.0 }, draw_probe, record)
+        refresh(mut scene, p)
+        let r = scene.rect_of(load) ?? NOWHERE
+        let last = scene.rect_of(tile_key(11, grid_columns(Album.of(p.s, Frame.of(ui.Size { w, h }))))) ?? NOWHERE
+        assert holds(scene.rect_of(SHEET.child("grid")) ?? NOWHERE, r) && r.y >= last.y + last.h
+        p.sent.clear()
+        let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        scene.input_with(mut p, .Down { x, y }, draw_probe, record)
+        scene.input_with(mut p, .Up { x, y }, draw_probe, record)
+        assert p.sent == [name(.LoadMoreGallery)]
+        p.s.gallery_total = 12
+        assert show(p, w, h).rect_of(load).is_none()
+    }
+}
+
+test "the dock's picture stands in only for the photo it is of" {
+    let s = with_gallery(3, 0)
+    s.gallery_thumbs.clear()
+    assert small_texture(s, 0).is_some() && small_texture(s, 1).is_none()
+    // The newest is damaged, and the dock shows the one after it.
+    s.thumb_path = s.gallery[1].path.clone()
+    s.gallery_preview = .None
+    assert small_texture(s, 0).is_none() && small_texture(s, 1).is_some() && large_texture(s).is_none()
+    check_everywhere("damaged newest", s)
+    assert show(Probe { s }, 960.0, 640.0).rect_of(SHEET.child("stage").child("frame").child("image")).is_none()
+}
+
+test "Reset is in the gallery and in Quick Tools whenever a folder is kept, there or not" {
+    for size in SIZES {
+        let (w, h) = size
+        // Custom and in use; kept, but gone; nothing to reset.
+        for scene_no in 0..3 {
+            let want: Vec<str> = if scene_no < 2 { [name(.ResetSaveFolder)] } else { [] }
+            for n in [0u64, 1, 12] {
+                for mode in [glance.GalleryViewMode.Viewer, glance.GalleryViewMode.Grid] {
+                    let s = with_page(n, if n == 12 { 67_890 } else { n }, n / 2)
+                    s.gallery_mode = mode
+                    s.custom_save_dir = scene_no == 0
+                    s.has_saved_pref = scene_no < 2
+                    if scene_no == 0 { s.save_dir_display = "~/Documents/A client with a long name/2026/Portraits of everyone we know" }
+                    check_everywhere("reset $scene_no $n", s)
+                    let (reset, change) = if n > 0 { (start_key("reset"), start_key("change")) } else { (SHEET.child("empty").child("buttons").child("reset"), SHEET.child("empty").child("buttons").child("change")) }
+                    assert clicked_at(s, w, h, reset) == want
+                    assert clicked_at(s, w, h, change) == [name(.ChooseSaveFolder)]
+                    assert clicked_at(s, w, h, start_key("reveal")) == [name(.RevealSaveFolder)]
+                    s.gallery_open = false
+                    s.popover = .Tools
+                    check_everywhere("tools reset $scene_no", s)
+                    assert clicked_at(s, w, h, popover_key("folder", "reset")) == want
+                }
+            }
+        }
+    }
+}
+
+// ---- The shortcuts ----
+
+const SHORTCUTS_LIST: ui.Id = SHEET.child("list")
+
+/// Row `r` of group `g` in column `c` of the sheet.
+fn row_key(c: u64, g: u64, r: u64) -> ui.Id { SHORTCUTS_LIST.child("columns").index(c).index(g).index(r) }
+
+test "the shortcuts sheet names every key, the version and the folder, and scrolls to the last" {
     let s = with_photo()
     s.shortcuts_open = true
     s.save_dir_display = "~/Documents/A client with a long name/2026/Portraits of everyone we know"
     check_everywhere("shortcuts", s)
-    for size in SIZES {
-        let scene = show(Probe { s: s.clone() }, size.0, size.1)
+    let sizes: [(f32, f32, bool); 5] = [(960.0, 640.0, true), (820.0, 600.0, true), (640.0, 480.0, false), (820.0, 360.0, true), (480.0, 360.0, false)]
+    for size in sizes {
+        let (w, h, two) = size
+        let p = Probe { s: s.clone() }
+        let scene = show(p, w, h)
         assert frosted(scene) == 1
-        for i in 0..SHORTCUTS.len() { assert scene.rect_of(SHEET.child("columns").index(i / 8).index(i % 8)).is_some() }
+        let columns = shortcut_columns(two)
+        assert columns.len() == if two { 2 } else { 1 }
+        let card = scene.rect_of(SHEET) ?? NOWHERE
+        let list = scene.rect_of(SHORTCUTS_LIST) ?? NOWHERE
+        assert holds(ui.Rect { x: 0.0, y: 0.0, w, h }, card) && holds(card, list)
+        // As high as counted, so that nothing at its end is out of reach.
+        let whole = scene.rect_of(SHORTCUTS_LIST.child("columns")) ?? NOWHERE
+        let tallest: f32 = 0.0
+        for c in 0..columns.len() {
+            tallest = std.num.max<f32>(tallest, column_h(columns[c]))
+            for g in 0..columns[c].len() {
+                for r in 0..columns[c][g].rows.len() {
+                    let cap = scene.rect_of(row_key(c, g, r).child("cap")) ?? NOWHERE
+                    let key = scene.rect_of(row_key(c, g, r).child("cap").child("key")) ?? NOWHERE
+                    let what = scene.rect_of(row_key(c, g, r).child("what")) ?? NOWHERE
+                    // Every word is whole: inside its cap, and before the next column.
+                    assert holds(cap, key) && key.w > 0.0 && what.w > 0.0
+                    assert what.x + what.w <= whole.x + whole.w * (c + 1).to_f32() / columns.len().to_f32() + 0.01
+                }
+            }
+        }
+        assert (whole.h - tallest).abs() < 0.5
         assert scene.rect_of(SHEET.child("foot").child("version")).is_some() && scene.rect_of(SHEET.child("foot").child("folder")).is_some()
-        assert clicked_at(s, size.0, size.1, head_key("close")) == [name(.ToggleShortcuts)]
+        assert clicked_at(s, w, h, head_key("close")) == [name(.ToggleShortcuts)]
+
+        scene.input_with(mut p, .Wheel { x: w * 0.5, y: h * 0.5, dy: 50_000.0 }, draw_probe, record)
+        refresh(mut scene, p)
+        for c in 0..columns.len() {
+            let g = columns[c].len() - 1
+            assert holds(list, scene.rect_of(row_key(c, g, columns[c][g].rows.len() - 1)) ?? NOWHERE)
+        }
+    }
+    // In the window Glance opens with, all of it is there at once.
+    let list = show(Probe { s }, 960.0, 640.0).rect_of(SHORTCUTS_LIST) ?? NOWHERE
+    for groups in shortcut_columns(true) { assert list.h >= column_h(groups) - KEY_GAP }
+}
+
+test "README lists the same keys and buttons as the sheet" {
+    provide { std.sys.Host } {
+        let readme = std.sys.Fs.read_text("README.md")?
+        for g in shortcut_columns(false)[0] {
+            assert readme.contains("### ${g.title}\n")
+            for row in g.rows {
+                let there = readme.contains("| ${row.0} | ${row.1} |")
+                if !there { dbg("README lacks ${row.0}") }
+                assert there
+            }
+        }
     }
 }

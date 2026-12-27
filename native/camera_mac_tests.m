@@ -611,23 +611,32 @@ static void set_changed(NSString *path, time_t seconds, long nanoseconds) {
     CHECK(utimensat(AT_FDCWD, path.UTF8String, times, 0) == 0);
 }
 
-static NSData *scan(NSString *dir, uint32_t max_items) {
+// The page of `limit` pictures from `offset` on, as packed; `total` gets how many there are in all.
+static NSData *scan_page(NSString *dir, uint32_t offset, uint32_t limit, uint32_t *total) {
     NSData *path = [dir dataUsingEncoding:NSUTF8StringEncoding];
-    size_t len = glance_cam_scan_folder(path.bytes, path.length, max_items, NULL, 0);
+    *total = 77;
+    size_t len = glance_cam_scan_folder(path.bytes, path.length, offset, limit, total, NULL, 0);
+    CHECK(*total != 77);
     NSMutableData *out = [NSMutableData dataWithLength:len];
     if (len == 0) return out;
     // A short buffer is left alone.
     uint8_t *bytes = out.mutableBytes;
     bytes[0] = 77;
-    CHECK(glance_cam_scan_folder(path.bytes, path.length, max_items, bytes, len - 1) == len && bytes[0] == 77);
-    CHECK(glance_cam_scan_folder(path.bytes, path.length, max_items, bytes, len) == len);
+    CHECK(glance_cam_scan_folder(path.bytes, path.length, offset, limit, NULL, bytes, len - 1) == len && bytes[0] == 77);
+    uint32_t again = 0;
+    CHECK(glance_cam_scan_folder(path.bytes, path.length, offset, limit, &again, bytes, len) == len && again == *total);
     return out;
 }
 
+static NSData *scan(NSString *dir, uint32_t limit) {
+    uint32_t total;
+    return scan_page(dir, 0, limit, &total);
+}
+
 // Each picture as "name WxH", checking what else is said about it.
-static NSArray<NSString *> *scanned(NSString *dir, uint32_t max_items) {
+static NSArray<NSString *> *scanned_page(NSString *dir, uint32_t offset, uint32_t limit, uint32_t *total) {
     NSMutableArray<NSString *> *found = [NSMutableArray array];
-    NSData *packed = scan(dir, max_items);
+    NSData *packed = scan_page(dir, offset, limit, total);
     if (packed.length == 0) return found;
     size_t at = 0;
     const uint32_t count = read_le(packed, &at);
@@ -647,6 +656,11 @@ static NSArray<NSString *> *scanned(NSString *dir, uint32_t max_items) {
     }
     CHECK(at == packed.length);
     return found;
+}
+
+static NSArray<NSString *> *scanned(NSString *dir, uint32_t limit) {
+    uint32_t total;
+    return scanned_page(dir, 0, limit, &total);
 }
 
 static void test_a_folder_is_listed_newest_first(void) {
@@ -686,7 +700,15 @@ static void test_a_folder_is_listed_newest_first(void) {
     CHECK([joined(scanned(dir, 100)) isEqualToString:joined(all)]);
     CHECK([joined(scanned(dir, UINT32_MAX)) isEqualToString:joined(all)]);
     CHECK([joined(scanned(dir, 2)) isEqualToString:joined([all subarrayWithRange:NSMakeRange(0, 2)])]);
-    CHECK([joined(scanned(dir, 0)) isEqualToString:joined([all subarrayWithRange:NSMakeRange(0, 1)])]);
+    CHECK(scanned(dir, 0).count == 0);
+    // Page by page, and past the end. The total leaves out whatever is not listed.
+    const struct { uint32_t offset, limit, count; } pages[] = { { 0, 0, 0 }, { 0, 4, 4 }, { 4, 4, 2 }, { 5, UINT32_MAX, 1 }, { 6, 4, 0 }, { UINT32_MAX, UINT32_MAX, 0 } };
+    for (size_t i = 0; i < sizeof pages / sizeof *pages; i++) {
+        uint32_t total;
+        NSArray<NSString *> *page = scanned_page(dir, pages[i].offset, pages[i].limit, &total);
+        CHECK(total == all.count && page.count == pages[i].count);
+        if (page.count > 0) CHECK([joined(page) isEqualToString:joined([all subarrayWithRange:NSMakeRange(pages[i].offset, page.count)])]);
+    }
     // Slashes at the end change nothing.
     CHECK([scan([dir stringByAppendingString:@"//"], 100) isEqualToData:scan(dir, 100)]);
     remove_folder(dir);
@@ -697,9 +719,60 @@ static void test_a_folder_without_pictures_lists_nothing(void) {
     CHECK(scan(dir, 10).length == 0);
     CHECK(scan([dir stringByAppendingPathComponent:@"none"], 10).length == 0);
     CHECK(scan(@"", 10).length == 0);
-    CHECK(glance_cam_scan_folder(NULL, 0, 10, NULL, 0) == 0);
-    CHECK(glance_cam_scan_folder((const uint8_t *)"\xff\xfe", 2, 10, NULL, 0) == 0);
-    CHECK(glance_cam_scan_folder((const uint8_t *)"/tmp\0x", 6, 10, NULL, 0) == 0);
+    uint32_t total = 7;
+    CHECK(glance_cam_scan_folder(NULL, 0, 0, 10, &total, NULL, 0) == 0 && total == 0);
+    total = 7;
+    CHECK(glance_cam_scan_folder((const uint8_t *)"\xff\xfe", 2, 0, 10, &total, NULL, 0) == 0 && total == 0);
+    CHECK(glance_cam_scan_folder((const uint8_t *)"/tmp\0x", 6, 0, 10, NULL, NULL, 0) == 0);
+    remove_folder(dir);
+}
+
+// More than the 1024 that were once all it listed.
+static void test_a_large_folder_is_listed_to_its_last_picture(void) {
+    enum { kMany = 1100, kPage = 256 };
+    NSString *dir = new_folder(), *first = [dir stringByAppendingPathComponent:@"0000.png"];
+    NSString *(^named)(uint32_t) = ^(uint32_t i) { return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%04u.png", i]]; };
+    write_picture(first, UTTypePNG, 8, 4, 0, 255);
+    for (uint32_t i = 1; i < kMany; i++) CHECK(link(first.UTF8String, named(i).UTF8String) == 0);
+    // One file under many names has one time, so they go by name from last to first.
+    uint32_t total, next = kMany, offset = 0;
+    while (next > 0) {
+        NSArray<NSString *> *page = scanned_page(dir, offset, kPage, &total);
+        CHECK(total == kMany && page.count == MIN((uint32_t)kPage, next));
+        if (page.count == 0) break;
+        for (NSString *entry in page) {
+            NSString *want = [NSString stringWithFormat:@"%04u.png 8x4", --next];
+            CHECK([entry isEqualToString:want]);
+        }
+        offset += kPage;
+    }
+    CHECK(next == 0 && scanned_page(dir, kMany, kPage, &total).count == 0 && total == kMany);
+
+    // Listed again, a photo that is gone moves the older ones up.
+    CHECK(unlink(named(kMany - 1).UTF8String) == 0);
+    CHECK([scanned_page(dir, kPage, 1, &total).firstObject isEqualToString:@"0842.png 8x4"] && total == kMany - 1);
+    remove_folder(dir);
+}
+
+static void test_a_file_written_again_is_read_again(void) {
+    NSString *dir = new_folder(), *path = [dir stringByAppendingPathComponent:@"p.png"], *other = [dir stringByAppendingPathComponent:@"q.png"];
+    write_picture(path, UTTypePNG, 40, 20, 0, 255);
+    set_changed(path, 1700000000, 0);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 40x20" ]]);
+    // In place, then by another file with the same time.
+    write_picture(path, UTTypePNG, 64, 48, 0, 255);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 64x48" ]]);
+    set_changed(path, 1700000000, 0);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 64x48" ]]);
+    write_picture(other, UTTypePNG, 48, 64, 0, 255);
+    set_changed(other, 1700000000, 0);
+    CHECK(rename(other.UTF8String, path.UTF8String) == 0);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 48x64" ]]);
+    // One that did not read as a picture may do so later.
+    CHECK([@"no" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    CHECK(scanned(dir, 9).count == 0);
+    write_picture(path, UTTypePNG, 16, 8, 0, 255);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"p.png 16x8" ]]);
     remove_folder(dir);
 }
 
@@ -827,6 +900,63 @@ static void test_a_picture_file_becomes_an_upright_png(void) {
     remove_folder(dir);
 }
 
+// Lists, loads and copies the only picture in `dir`, `name`, whose corners are the quarters' colours, the last
+// `alpha` opaque and each to within `slack`.
+static void check_format(NSString *dir, NSString *name, uint32_t w, uint32_t h, uint8_t alpha, int slack) {
+    NSString *path = [dir stringByAppendingPathComponent:name], *copy = [dir stringByAppendingPathComponent:@"copy.png"];
+    NSString *listed = [NSString stringWithFormat:@"%@ %ux%u", name, w, h];
+    CHECK([scanned(dir, 9) isEqualToArray:@[ listed ]]);
+    CHECK([load_png(path) writeToFile:copy atomically:NO]);
+    for (NSString *file in @[ path, copy ]) {
+        NSMutableData *px = [NSMutableData dataWithLength:(size_t)w * h * 4];
+        uint32_t got_w = 0, got_h = 0;
+        CHECK(load_rgba(file, MAX(w, h), px, &got_w, &got_h) == GLANCE_CAM_OK && got_w == w && got_h == h);
+        for (uint32_t i = 0; i < 4; i++) {
+            CHECK(has_pixel(px, w, i % 2 ? w - 1 : 0, i / 2 ? h - 1 : 0, kQuarters[i], i == 3 ? alpha : 255, slack));
+        }
+    }
+    CHECK([NSFileManager.defaultManager removeItemAtPath:copy error:NULL]);
+}
+
+static void test_a_heic_picture_is_listed_loaded_and_copied(void) {
+    NSArray *writable = CFBridgingRelease(CGImageDestinationCopyTypeIdentifiers());
+    if (![writable containsObject:UTTypeHEIC.identifier]) {
+        printf("skipped: this Mac can't write HEIC\n");
+        return;
+    }
+    NSString *dir = new_folder(), *path = [dir stringByAppendingPathComponent:@"IMG_1.HEIC"];
+    write_picture(path, UTTypeHEIC, 128, 64, 0, 255);
+    NSData *file = [NSData dataWithContentsOfFile:path];
+    CHECK(file.length > 12 && memcmp((const uint8_t *)file.bytes + 4, "ftyp", 4) == 0);
+    check_format(dir, @"IMG_1.HEIC", 128, 64, 255, 12);
+    // On its side, as a phone writes it.
+    write_picture(path, UTTypeHEIC, 128, 64, 6, 255);
+    CHECK([scanned(dir, 9) isEqualToArray:@[ @"IMG_1.HEIC 64x128" ]]);
+    uint32_t w = 0, h = 0;
+    NSMutableData *px = [NSMutableData dataWithLength:64 * 128 * 4];
+    CHECK(load_rgba(path, 128, px, &w, &h) == GLANCE_CAM_OK && w == 64 && h == 128);
+    CHECK(has_pixel(px, w, 0, 0, kQuarters[2], 255, 12) && has_pixel(px, w, w - 1, 0, kQuarters[0], 255, 12));
+    remove_folder(dir);
+}
+
+static void test_a_webp_picture_is_listed_loaded_and_copied(void) {
+    // 2 x 2, lossless (VP8L), from `cwebp -lossless -exact`: the quarters' colours, the last half opaque.
+    static const uint8_t webp[] = {
+        0x52, 0x49, 0x46, 0x46, 0x30, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c, 0x23, 0x00, 0x00,
+        0x00, 0x2f, 0x01, 0x40, 0x00, 0x10, 0x1f, 0x20, 0x10, 0x48, 0xde, 0x1f, 0x3a, 0x8d, 0xf9, 0x17, 0x10, 0x14, 0xfc,
+        0x1f, 0x9d, 0x80, 0xa0, 0xe8, 0xba, 0xe5, 0x22, 0x66, 0x0f, 0xc2, 0x0d, 0x18, 0x22, 0xfa, 0x1f, 0x02, 0x00,
+    };
+    NSString *dir = new_folder(), *path = [dir stringByAppendingPathComponent:@"p.webp"];
+    CHECK([[NSData dataWithBytes:webp length:sizeof webp] writeToFile:path atomically:NO]);
+    check_format(dir, @"p.webp", 2, 2, 128, 2);
+    // Cut short it is refused, not half shown.
+    CHECK([[NSData dataWithBytes:webp length:24] writeToFile:path atomically:NO]);
+    uint32_t w = 7, h = 7;
+    NSMutableData *px = [NSMutableData dataWithLength:2 * 2 * 4];
+    CHECK(load_rgba(path, 16, px, &w, &h) == GLANCE_CAM_ERR_FAILED && w == 0 && h == 0);
+    remove_folder(dir);
+}
+
 int main(void) {
     void (*const tests[])(void) = {
         test_a_throwing_configuration_is_committed,
@@ -850,10 +980,14 @@ int main(void) {
         test_publishing_never_replaces_a_file,
         test_a_folder_is_listed_newest_first,
         test_a_folder_without_pictures_lists_nothing,
+        test_a_large_folder_is_listed_to_its_last_picture,
+        test_a_file_written_again_is_read_again,
         test_a_picture_file_is_scaled_to_fit_and_never_up,
         test_a_transparent_picture_keeps_its_colours,
         test_files_that_are_not_pictures_are_refused,
         test_a_picture_file_becomes_an_upright_png,
+        test_a_heic_picture_is_listed_loaded_and_copied,
+        test_a_webp_picture_is_listed_loaded_and_copied,
     };
     const size_t count = sizeof tests / sizeof *tests;
     for (size_t i = 0; i < count; i++) {

@@ -1954,6 +1954,8 @@ static CGAffineTransform upright(uint32_t orientation, CGFloat w, CGFloat h) {
     NSString *name;
     struct timespec changed;
     uint64_t size;
+    ino_t inode;
+    uint32_t w, h; // As shown; 0 x 0 when it does not read as a picture.
 }
 @end
 
@@ -1965,10 +1967,15 @@ static CGAffineTransform upright(uint32_t orientation, CGFloat w, CGFloat h) {
     return [other->name compare:name options:NSLiteralSearch];
 }
 
+// Whether `other`, of the same name, is the same file with nothing written to it since.
+- (bool)isUnchanged:(GlanceFile *)other {
+    return inode == other->inode && size == other->size && changed.tv_sec == other->changed.tv_sec && changed.tv_nsec == other->changed.tv_nsec;
+}
+
 @end
 
 // The files in `folder`, which ends in a slash, that are named like pictures.
-static NSArray<GlanceFile *> *picture_files(NSString *folder) {
+static NSArray<GlanceFile *> *files_named_like_pictures(NSString *folder) {
     NSSet<NSString *> *kinds = [NSSet setWithObjects:@"png", @"jpg", @"jpeg", @"heic", @"webp", nil];
     NSMutableArray<GlanceFile *> *files = [NSMutableArray array];
     for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:NULL]) {
@@ -1980,62 +1987,99 @@ static NSArray<GlanceFile *> *picture_files(NSString *folder) {
         file->name = name;
         file->changed = info.st_mtimespec;
         file->size = info.st_size > 0 ? (uint64_t)info.st_size : 0;
+        file->inode = info.st_ino;
         [files addObject:file];
     }
-    [files sortUsingSelector:@selector(compareNewestFirst:)];
     return files;
 }
 
-static bool append_text(NSMutableData *data, NSString *text) {
-    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
-    if (utf8.length == 0 || utf8.length > UINT32_MAX) return false;
+// The folder listed last and its files by name, so that listing it again reads only the headers of files
+// that are new or have changed. Guarded by `g_lock`.
+static NSString *g_listed_folder;
+static NSDictionary<NSString *, GlanceFile *> *g_listed_files;
+
+// The pictures in `folder`, which ends in a slash, newest first.
+static NSArray<GlanceFile *> *picture_files(NSString *folder) {
+    NSArray<GlanceFile *> *files = files_named_like_pictures(folder);
+    os_unfair_lock_lock(&g_lock);
+    NSDictionary<NSString *, GlanceFile *> *known = [folder isEqualToString:g_listed_folder] ? g_listed_files : nil;
+    os_unfair_lock_unlock(&g_lock);
+    NSMutableArray<GlanceFile *> *unread = [NSMutableArray array];
+    NSMutableDictionary<NSString *, GlanceFile *> *by_name = [NSMutableDictionary dictionaryWithCapacity:files.count];
+    for (GlanceFile *file in files) {
+        GlanceFile *before = known[file->name];
+        if (before && before->w > 0 && [file isUnchanged:before]) {
+            file->w = before->w;
+            file->h = before->h;
+        } else {
+            [unread addObject:file];
+        }
+        by_name[file->name] = file;
+    }
+    // On all cores, because a folder can hold thousands. Each file is written to by one of them only.
+    dispatch_apply(unread.count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        @autoreleasepool {
+            GlanceFile *file = unread[i];
+            CGImageSourceRef source = create_source([folder stringByAppendingString:file->name]);
+            if (!source) return;
+            uint32_t w, h, orientation;
+            if (read_header(source, &w, &h, &orientation)) {
+                file->w = w;
+                file->h = h;
+            }
+            CFRelease(source);
+        }
+    });
+    os_unfair_lock_lock(&g_lock);
+    g_listed_folder = folder;
+    g_listed_files = by_name;
+    os_unfair_lock_unlock(&g_lock);
+
+    NSMutableArray<GlanceFile *> *pictures = [NSMutableArray arrayWithCapacity:files.count];
+    for (GlanceFile *file in files) {
+        if (file->w > 0) [pictures addObject:file];
+    }
+    [pictures sortUsingSelector:@selector(compareNewestFirst:)];
+    return pictures;
+}
+
+static void append_text(NSMutableData *data, NSString *text) {
+    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
     append_le(data, (uint32_t)utf8.length);
     [data appendData:utf8];
-    return true;
 }
 
-// `file` as scan_folder writes it; nil when it does not read as a picture.
-static NSData *pack_file(GlanceFile *file, NSString *folder) {
-    NSString *path = [folder stringByAppendingString:file->name];
-    CGImageSourceRef source = create_source(path);
-    if (!source) return nil;
-    uint32_t w, h, orientation;
-    bool known = read_header(source, &w, &h, &orientation);
-    CFRelease(source);
+// Appends `file` as scan_folder writes it.
+static void append_file(NSMutableData *data, GlanceFile *file, NSString *folder) {
     char stamp[32];
-    if (!known || format_stamp(file->changed.tv_sec, stamp, sizeof stamp) == 0) return nil;
-    NSMutableData *packed = [NSMutableData data];
-    append_le(packed, (uint32_t)(file->size & UINT32_MAX));
-    append_le(packed, (uint32_t)(file->size >> 32));
-    append_le(packed, w);
-    append_le(packed, h);
-    return append_text(packed, path) && append_text(packed, file->name) && append_text(packed, @(stamp)) ? packed : nil;
+    if (format_stamp(file->changed.tv_sec, stamp, sizeof stamp) == 0) strlcpy(stamp, "unknown", sizeof stamp);
+    append_le(data, (uint32_t)(file->size & UINT32_MAX));
+    append_le(data, (uint32_t)(file->size >> 32));
+    append_le(data, file->w);
+    append_le(data, file->h);
+    append_text(data, [folder stringByAppendingString:file->name]);
+    append_text(data, file->name);
+    append_text(data, @(stamp));
 }
 
-size_t glance_cam_scan_folder(const uint8_t *dir, size_t dir_len, uint32_t max_items, uint8_t *out, size_t out_len) {
+size_t glance_cam_scan_folder(const uint8_t *dir, size_t dir_len, uint32_t offset, uint32_t limit,
+                              uint32_t *out_total, uint8_t *out, size_t out_len) {
+    put_u32(out_total, 0);
     @autoreleasepool {
         NSString *folder = path_from(dir, dir_len);
         if (!folder) return 0;
         // The paths are spelled as Glance spells those of its own photos.
         while ([folder hasSuffix:@"/"]) folder = [folder substringToIndex:folder.length - 1];
         folder = [folder stringByAppendingString:@"/"];
-        const uint32_t most = MIN(MAX(max_items, 1u), GLANCE_CAM_SCAN_ITEMS_MAX);
-        uint32_t count = 0;
-        NSMutableData *items = [NSMutableData data];
-        for (GlanceFile *file in picture_files(folder)) {
-            if (count == most) break;
-            @autoreleasepool {
-                NSData *packed = pack_file(file, folder);
-                if (!packed) continue;
-                [items appendData:packed];
-                count++;
-            }
-        }
-        if (count == 0) return 0;
-        NSMutableData *all = [NSMutableData dataWithCapacity:items.length + sizeof count];
-        append_le(all, count);
-        [all appendData:items];
-        return put_data(all, out, out_len);
+        NSArray<GlanceFile *> *pictures = picture_files(folder);
+        const uint32_t total = (uint32_t)MIN(pictures.count, UINT32_MAX);
+        put_u32(out_total, total);
+        if (offset >= total || limit == 0) return 0;
+        const uint32_t count = MIN(limit, total - offset);
+        NSMutableData *page = [NSMutableData data];
+        append_le(page, count);
+        for (GlanceFile *file in [pictures subarrayWithRange:NSMakeRange(offset, count)]) append_file(page, file, folder);
+        return put_data(page, out, out_len);
     }
 }
 

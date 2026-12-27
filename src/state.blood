@@ -47,8 +47,10 @@ pub const CUSTOM_TIMER_DEFAULT_SECS: u32 = 15
 pub const PREVIEW_EDGE_PX: u32 = 1024
 /// The longer side, in pixels, of a texture in the gallery's grid and filmstrip, and in the dock.
 pub const GALLERY_THUMB_EDGE_PX: u32 = 384
-/// The newest photos of the folder that the gallery lists.
-pub const MAX_GALLERY_ITEMS: u32 = 256
+/// The photos of the folder that the gallery lists at first, and again each time it goes on.
+pub const GALLERY_PAGE: u64 = 256
+/// This many photos from the last one listed, the gallery asks for the next page.
+pub const GALLERY_AHEAD: u64 = 16
 /// The grid textures kept at a time.
 pub const MAX_GALLERY_CACHE: u64 = 48
 
@@ -323,17 +325,23 @@ pub struct AppState {
     pub default_save_dir: str = ""
     /// Someone chose `save_dir`; it is not just the default.
     pub custom_save_dir: bool = false
+    /// A folder is kept for the next run, even if it is not there now and `save_dir` is the default.
+    pub has_saved_pref: bool = false
     /// `save_dir` for display, with `~` for the home folder.
     pub save_dir_display: str = "~/Pictures/Glance"
 
     // The last photo.
     pub last_photo: Option<CapturedPhoto> = .None
-    /// Its texture, in the dock.
+    /// The dock's texture: of the last photo, or of the newest one that can be read.
     pub thumb: Option<Thumb> = .None
+    /// The path of the photo in `thumb`.
+    pub thumb_path: str = ""
 
     // The gallery, which lists the photos in `save_dir`.
-    /// Newest first, at most `MAX_GALLERY_ITEMS`.
+    /// Newest first, without gaps, and page by page: older ones may still be missing at the end.
     pub gallery: Vec<CapturedPhoto> = []
+    /// How many photos the folder holds, listed or not.
+    pub gallery_total: u64 = 0
     pub gallery_open: bool = false
     pub gallery_mode: GalleryViewMode = .Viewer
     /// The selected photo's place in `gallery`.
@@ -365,6 +373,15 @@ pub fn AppState.active_index(s: AppState) -> Option<u64> {
     for i in 0..s.devices.len() { if s.devices[i].id == id { return .Some(i) } }
     .None
 }
+
+/// How many photos there are in the folder, including those not listed yet.
+pub fn AppState.photo_count(s: AppState) -> u64 { std.num.max<u64>(s.gallery.len(), s.gallery_total) }
+
+/// Whether there is a choice of folder to take back.
+pub fn AppState.can_reset_folder(s: AppState) -> bool { s.custom_save_dir || s.has_saved_pref }
+
+/// `count` photos rounded up to whole pages, and at least one.
+pub fn whole_pages(count: u64) -> u64 { std.num.max<u64>((count + GALLERY_PAGE - 1) / GALLERY_PAGE, 1) * GALLERY_PAGE }
 
 /// The photo that Copy, Reveal, Save As and Delete are about: the selected one while the gallery is open,
 /// otherwise the last one taken, which also stands in for a gallery that has not been listed yet.
@@ -484,6 +501,8 @@ pub enum Msg {
     SelectGalleryPhoto { index: u64 }
     GalleryPrev
     GalleryNext
+    /// Lists the next page of older photos.
+    LoadMoreGallery
 
     // Where photos go.
     ChooseSaveFolder
@@ -509,12 +528,15 @@ pub enum Msg {
     PhotoSaved { photo: CapturedPhoto, thumb: Option<Thumb> }
     PhotoFailed { message: str }
     /// The file at `path` is in the Trash and its textures released, whatever is selected by now.
-    /// `dock_thumb` is the texture of the newest photo left.
-    PhotoDeleted { path: str, dock_thumb: Option<Thumb> }
+    /// `dock_thumb` is the texture of the newest photo left that can be read.
+    PhotoDeleted { path: str, dock_thumb: Option<GalleryThumb> }
     /// Where photos go from now on: at the start, and after the folder was chosen or reset.
-    SaveDirLoaded { dir: str, default_dir: str, display: str, custom: bool }
-    /// The photos in the folder, newest first, with the dock's texture and the gallery's.
-    GalleryLoaded { photos: Vec<CapturedPhoto>, dock_thumb: Option<Thumb>, preview: Option<Thumb>, thumbs: Vec<GalleryThumb> }
+    SaveDirLoaded { dir: str, default_dir: str, display: str, custom: bool, saved_pref: bool }
+    /// The newest photos in the folder, which holds `total`, with the dock's texture and the gallery's. The
+    /// photo looked at stays selected if it is still there.
+    GalleryLoaded { photos: Vec<CapturedPhoto>, total: u64, dock_thumb: Option<GalleryThumb>, preview: Option<Thumb>, thumbs: Vec<GalleryThumb> }
+    /// The photos that come after those listed.
+    GalleryPageLoaded { photos: Vec<CapturedPhoto> }
     /// The gallery's textures after `.SyncGalleryTextures`. They replace the ones before, which are
     /// already released unless they are in here again.
     GalleryTexturesUpdated { preview: Option<Thumb>, thumbs: Vec<GalleryThumb> }
@@ -563,9 +585,13 @@ pub enum SideEffect {
     ResetSaveFolder
     /// Show `dir` in Finder.
     RevealSaveFolder { dir: str }
-    /// Load the textures that the gallery shows in `mode`: the photo at `selected_path` large, and small
-    /// ones around `center_index`. Release the others and answer `.GalleryTexturesUpdated`.
-    SyncGalleryTextures { selected_path: Option<str>, mode: GalleryViewMode, center_index: u64 }
+    /// Load the textures of what the gallery shows by the time this is performed: the selected photo large,
+    /// and small ones around it. Release the others and answer `.GalleryTexturesUpdated`. It names no photo,
+    /// because work before it in the same turn may have changed the folder.
+    SyncGalleryTextures
+    /// List the photos after the first `offset`, up to a whole page, and answer `.GalleryPageLoaded`; or
+    /// `.GalleryLoaded` when the folder has changed meanwhile. Ignored unless `offset` are listed.
+    LoadMoreGallery { offset: u64 }
 
     Quit
 }

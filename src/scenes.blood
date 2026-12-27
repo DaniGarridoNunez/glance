@@ -4,10 +4,10 @@ namespace glance.scenes
 /// The moment every scene shows. Frames depend only on this, so renders repeat exactly.
 const NOW_NS: u64 = 100_000_000_000
 
-pub const NAMES: [str; 24] = [
+pub const NAMES: [str; 26] = [
     "default", "trueview", "timer", "custom_timer", "countdown", "zoomed_countdown", "ringlight", "eyeline", "fit"
     "permission", "shortcuts", "tools", "tools_toast", "tools_save_dir", "dock_photos", "dock_minimized", "dock_minimized_countdown"
-    "preview", "delete", "gallery_viewer", "gallery_grid", "gallery_empty", "gallery_delete", "gallery_toast"
+    "preview", "delete", "gallery_viewer", "gallery_grid", "gallery_empty", "gallery_delete", "gallery_toast", "gallery_more", "gallery_reset"
 ]
 
 /// How each photo of the gallery scenes was taken, newest first: the seconds before now, the camera's zoom,
@@ -28,7 +28,9 @@ fn album_photo(i: u64) -> glance.CapturedPhoto {
 
 fn open_album(mut s: glance.AppState) {
     for i in 0..ALBUM.len() { s.gallery.push(album_photo(i)) }
+    s.gallery_total = s.gallery.len()
     s.last_photo = .Some(s.gallery[0].clone())
+    s.thumb_path = s.gallery[0].path.clone()
     s.gallery_open = true
 }
 
@@ -90,6 +92,14 @@ pub fn state_of(name: str) -> Option<glance.AppState> {
             if name == "gallery_grid" { s.gallery_mode = .Grid }
             s.confirm_delete = name == "gallery_delete"
             if name == "gallery_toast" { s.toast = .Some(glance.Toast { message: "Copied to clipboard", kind: .Success, started_ns: NOW_NS }) }
+        }
+        "gallery_more" | "gallery_reset" => {
+            // One page of a large folder: short, so that its end shows. The folder kept is not there now.
+            open_album(mut s)
+            s.gallery.truncate(4)
+            s.gallery_total = 412
+            s.has_saved_pref = true
+            if name == "gallery_more" { s.gallery_mode = .Grid }
         }
         "tools_toast" => {
             // Quick Tools opened during a countdown.

@@ -29,13 +29,15 @@ See [SECURITY.md](SECURITY.md).
 
 ### Photo gallery
 
-- **Always there.** The gallery lists the newest 256 photos in your folder, also those from earlier runs. The
-  last one is in the dock as soon as Glance opens; click it, or press V.
+- **Always there.** The gallery holds every photo in your folder, also those from earlier runs. The last one is
+  in the dock as soon as Glance opens; click it, or press V.
+- **However many there are.** It lists the newest 256 first and counts them all. Older ones follow by themselves as
+  you step towards them, or with *Load more* at the end of the grid.
 - **One photo or all of them.** The viewer shows a photo large, with a filmstrip under it; the arrow keys step
   through. The grid shows them all; click one to see it large.
 - **Copy, Reveal in Finder, Save As and Delete.** Copy puts a PNG on the clipboard, which every app can paste.
-  Save As keeps the format of the original. Delete asks once more, then moves the photo to the Trash, where
-  Finder can put it back.
+  Save As keeps the format of the original; a copy saved into the same folder is in the gallery at once. Delete
+  asks once more, *Confirm Delete*, then moves the photo to the Trash, where Finder can put it back.
 - **PNG, JPEG, HEIC and WebP.** Glance saves PNG and shows the other pictures in the folder too. It leaves out
   hidden files and pictures that are only in iCloud.
 
@@ -44,7 +46,9 @@ See [SECURITY.md](SECURITY.md).
 - Photos go to `~/Pictures/Glance`, or to **any folder you choose** with *Change…* in Quick Tools or the gallery.
 - Glance remembers it in `~/Library/Application Support/Glance/prefs.txt`. If the folder is not there the next
   time, for example on a disk that is not connected, Glance says so and uses the default until it is back.
-- *Reset* in Quick Tools goes back to the default. A click on the folder's name shows it in Finder.
+- *Reset*, in Quick Tools and the gallery, forgets the folder and goes back to the default. It is there whenever a
+  folder is remembered, also one that can't be found.
+- A click on the folder's name, in either place, shows it in Finder.
 
 ### Minimizable dock
 
@@ -56,42 +60,80 @@ See [SECURITY.md](SECURITY.md).
 
 | Option | Choices |
 |---|---|
-| Zoom | 1×, 1.25×, 1.5×, 2× and 2.5×, or in steps of 0.1 with + and − |
+| Zoom | 1×, 1.25×, 1.5×, 2× and 2.5×, or in steps of 0.1 with +, = and − |
 | Framing | Fill covers the window, Fit shows the whole picture |
 | Sound | Shutter and countdown sounds on or muted |
 | Ring light | Lights your face from the edges of the window: neutral, warm or cool |
 | Guide | Rule of thirds, or an eye line for meetings |
 | Window | On top of all other windows |
 | Freeze | Holds the picture still, to check details; you can save it too |
-| Save to | The folder for photos |
+| Save to | The folder for photos: show it in Finder, change it or reset it |
 | Camera | Any camera connected to the Mac, from the top right corner |
 
-## Keyboard
+## Shortcuts and controls
 
 Press ? in Glance to see these:
 
-| Key | Action |
+### Camera & Shutter
+
+| Key or button | Action |
 |---|---|
 | Space / Return | Take photo / Cancel timer |
 | M | Mirror / True View |
-| F | Freeze / Resume frame |
-| T / 0–4 | Timer menu / Instant, presets |
-| V | Open / Close Gallery |
-| ← / → | Browse Gallery photos |
-| D | Minimize / Expand dock |
-| L | Cycle Ring Light |
-| G | Framing Guide / Gallery grid |
-| P | Pin window on top |
-| A | Fill / Fit framing |
-| + / − | Digital zoom |
+| F | Freeze / Resume |
+| L | Ring Light |
+| G | Framing Guide |
+| A | Fill / Fit |
+| + / = / − | Zoom in or out |
 | C | Switch camera |
 | S | Mute / Unmute sound |
-| ⌘C / ⌘S | Copy / Save photo as |
-| Esc / ? | Dismiss / Shortcuts |
+| P | Pin on top |
+| D | Minimize / Expand dock |
 
-0 is instant and 1 to 4 are 3, 5, 7 and 10 seconds. In the gallery, Space and Return close it. ⌘C and ⌘S are
-about the photo you look at, or the last one while the gallery is closed. ⌘Q quits. Holding a key down acts
-once, except for + and − and the arrows.
+### Timer
+
+| Key or button | Action |
+|---|---|
+| T | Timer menu |
+| 0 | Instant |
+| 1 – 4 | 3s / 5s / 7s / 10s |
+| 0 – 9 | Custom: type the seconds |
+| ↑ / ↓ | Custom: one more / less |
+| Backspace | Custom: delete a digit |
+| Return / Esc | Custom: set / cancel |
+
+The last four are for the custom timer, while its length is being typed: 1 to 60 seconds.
+
+### Gallery & Photos
+
+| Key or button | Action |
+|---|---|
+| V | Open / Close Gallery |
+| ← / → | Previous / Next photo |
+| G | All photos / One photo |
+| Space / Return | Close Gallery |
+| ⌘C | Copy photo |
+| ⌘S | Save copy as |
+| Click Reveal | Show photo in Finder |
+| Click Delete | Twice: move photo to Trash |
+| Click Load more | List older photos |
+| Click Change… | Choose the save folder |
+| Click Reset | Back to the default folder |
+
+G and the arrows do this while the gallery is open. ⌘C and ⌘S are about the photo you look at, or the last one while
+the gallery is closed. *Change…* and *Reset* are also in Quick Tools; there is a *Reset* only when a folder is
+remembered.
+
+### App
+
+| Key or button | Action |
+|---|---|
+| Esc | Cancel / Dismiss, step by step |
+| ? | This help |
+| ⌘Q | Quit |
+
+Esc ends one thing at a time: the countdown, typing a timer, an open menu, this help, the question about deleting, the
+gallery and then a freeze. Holding a key down acts once, except for +, = and −, the arrows, and what types a timer.
 
 ## Build from source
 
@@ -111,7 +153,8 @@ To try it without a camera or any permission, with a synthetic picture:
 open dist/Glance.app --args --demo
 ```
 
-The demo has a folder of its own among the temporary files, and neither reads nor changes your preferences.
+The demo has a folder of its own, `Glance-demo` among the temporary files. It leaves your
+preferences alone, and your photos too unless you choose their folder.
 
 To look at the interface without opening a window, draw a scene to a PNG:
 
@@ -122,7 +165,7 @@ build/Glance --headless-render out.png --scene countdown --width 960 --height 64
 Scenes: `default`, `trueview`, `timer`, `custom_timer`, `countdown`, `zoomed_countdown`, `ringlight`, `eyeline`,
 `fit`, `permission`, `shortcuts`, `tools`, `tools_toast`, `tools_save_dir`, `dock_photos`, `dock_minimized`,
 `dock_minimized_countdown`, `preview`, `delete`, `gallery_viewer`, `gallery_grid`, `gallery_empty`,
-`gallery_delete` and `gallery_toast`.
+`gallery_delete`, `gallery_toast`, `gallery_more` and `gallery_reset`.
 
 | File | Holds |
 |---|---|
