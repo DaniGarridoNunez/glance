@@ -1,0 +1,571 @@
+namespace glance.view
+
+fn dock_key(name: str, full: bool = true) -> ui.Id {
+    let dock = ui.key("root").child("dock_layer").child("dock")
+    match name {
+        "shutter" => dock.child(name)
+        "thumb" | "mirror" => dock.child("left").child(name)
+        "freeze" | "ring" if full => dock.child("left").child("picture").child(name)
+        "timer" => dock.child("right").child(name)
+        _ => dock.child("right").child("tools").child(name)
+    }
+}
+
+fn popover_key(row: str, name: str) -> ui.Id {
+    ui.key("root").child("popover").child("anchor").child("card").child(row).child(name)
+}
+
+/// The state on screen, and every message the view sent. Nothing here applies a message.
+struct Probe {
+    s: glance.AppState
+    sent: Vec<str> = []
+}
+
+fn draw_probe(p: Probe, mut v: ui.View<glance.Msg>) { draw(p.s, mut v) }
+
+fn record(mut p: Probe, move msg: glance.Msg, move cmds: ui.Cmds<glance.Msg>) -> ui.Cmds<glance.Msg> {
+    p.sent.push(name(msg))
+    move cmds
+}
+
+/// `glance.Msg` has no `Eq`, so tests compare this text, which keeps every payload.
+fn name(msg: glance.Msg) -> str {
+    match msg {
+        .Activity => "Activity"
+        .Shutter => "Shutter"
+        .SetTimer(preset) => "SetTimer ${preset.label()}"
+        .EditCustomTimer => "EditCustomTimer"
+        .CustomTimerText(text) => "CustomTimerText ${text}"
+        .CustomTimerStep(delta) => "CustomTimerStep ${delta}"
+        .CommitCustomTimer => "CommitCustomTimer"
+        .ToggleMirror => "ToggleMirror"
+        .ToggleFreeze => "ToggleFreeze"
+        .CycleRingLight => "CycleRingLight"
+        .SetRingLight(light) => "SetRingLight ${light.label()}"
+        .CycleGuide => "CycleGuide"
+        .SetGuide(guide) => "SetGuide ${guide.label()}"
+        .ToggleAspect => "ToggleAspect"
+        .SetZoom(zoom) => "SetZoom ${zoom}"
+        .ZoomStep(steps) => "ZoomStep ${steps}"
+        .TogglePin => "TogglePin"
+        .ToggleHideFromShare => "ToggleHideFromShare"
+        .ToggleMute => "ToggleMute"
+        .NextCamera => "NextCamera"
+        .SelectCamera(index) => "SelectCamera ${index}"
+        .RefreshCameras => "RefreshCameras"
+        .RetryCamera => "RetryCamera"
+        .OpenPrivacySettings => "OpenPrivacySettings"
+        .TogglePopover(popover) => "TogglePopover ${popover}"
+        .ClosePopover => "ClosePopover"
+        .ToggleShortcuts => "ToggleShortcuts"
+        .Escape => "Escape"
+        .OpenPreview => "OpenPreview"
+        .ClosePreview => "ClosePreview"
+        .CopyPhoto => "CopyPhoto"
+        .RevealPhoto => "RevealPhoto"
+        .SavePhotoAs => "SavePhotoAs"
+        .DeletePhoto => "DeletePhoto"
+        .Quit => "Quit"
+        _ => "a message the view never sends"
+    }
+}
+
+const T0: u64 = 100_000_000_000
+
+fn live() -> glance.AppState {
+    glance.AppState { status: .Live, feed_w: 1280, feed_h: 720, ..glance.AppState.new(T0) }
+}
+
+fn with_cameras(n: u64) -> glance.AppState {
+    let s = live()
+    for i in 0..n { s.devices.push(glance.CameraDevice { id: "cam${i}", name: if i == 0 { "FaceTime HD Camera" } else { "Studio Display Camera ${i} with a long name" } }) }
+    s.active_device = .Some(0)
+    s
+}
+
+fn with_photo() -> glance.AppState {
+    let s = with_cameras(1)
+    s.thumb = .Some(glance.Thumb { image: 7, width: 1024, height: 576 })
+    s.last_photo = .Some(glance.CapturedPhoto {
+        path: "/tmp/g.png", file_name: "Glance 2026-12-27 at 12.40.11.png", width: 1920, height: 1080
+        size_bytes: 2_340_000, timestamp_label: "27 December 2026 at 12:40:11"
+    })
+    s
+}
+
+fn counting() -> glance.AppState {
+    let s = with_photo()
+    s.timer = .Sec5
+    s.countdown = .Some(glance.Countdown.new(5, T0))
+    s.now_ns = T0 + 2 * glance.NS_PER_SEC
+    s
+}
+
+/// A scene showing `p`, settled.
+fn show(p: Probe, w: f32, h: f32) -> ui.Scene<glance.Msg> {
+    let scene = ui.Scene.open<glance.Msg>(512, w, h)
+    scene.prefer(.Instant)
+    refresh(mut scene, p)
+    scene
+}
+
+fn refresh(mut w: ui.Scene<glance.Msg>, p: Probe) {
+    let sh = ui.FakeShell {}
+    for _i in 0..3 {
+        w.invalidate()
+        let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_probe)
+    }
+}
+
+fn frosted(w: ui.Scene<glance.Msg>) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.slab.v.decl.len() { if w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()].frost > 0.0 { n += 1 } }
+    n
+}
+
+/// The one finding to expect: `.Fill` crops the picture to the window, and the lint takes a clip that
+/// is exactly the window for no clip at all.
+fn is_cropped_picture(w: ui.Scene<glance.Msg>, f: ui.LayoutFinding) -> bool {
+    let .Some(picture) = w.rect_of(ui.key("root").child("feed").child("picture")) else { return false }
+    f.rule == .AuditDefect { kind: .ClipViolation } && f.detail.starts_with("image:0: unclipped") && f.rect == picture
+}
+
+/// Lint-clean, within the frost budget, and every control whole and inside the window.
+fn check_fits(name: str, s: glance.AppState, w: f32, h: f32) {
+    let p = Probe { s: s.clone() }
+    let scene = show(p, w, h)
+    let findings: Vec<ui.LayoutFinding> = []
+    for f in ui.lint_layout(scene, ui.LayoutLintConfig { check_text_below_6pt: true }) {
+        if !is_cropped_picture(scene, f) { findings.push(f.clone()) }
+    }
+    for f in findings { dbg("${name} ${w}x${h}: ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}") }
+    assert findings.is_empty()
+    assert frosted(scene) <= 4 && frosted(scene) <= glance.MAX_FROSTED_NODES
+    let d = scene.slab.v.decl
+    let shown = scene.slab.shown
+    for i in 0..d.len() {
+        let button = d.kind[i] is ui.engine.Kind.Button
+        let r = shown.presented[i]
+        // Rows in a scrolling list may run past its end; nothing else may leave the window.
+        let scrolls = !ui.engine.is_no_clip(shown.clip[i])
+        if button && !scrolls {
+            let inside = r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w + 0.01 && r.y + r.h <= h + 0.01
+            if !inside { dbg("${name} ${w}x${h}: button ${i} at ${r.x},${r.y} ${r.w}x${r.h}") }
+            assert inside
+        }
+        // A fixed card or bar must hold what is in it.
+        let parent = d.parent[i]
+        if parent != ui.NO_NODE && !scrolls && r.w > 0.0 {
+            let k = parent.to_u64()
+            let st = d.styles[d.style[k].to_u64()]
+            if st.frost > 0.0 {
+                let q = shown.presented[k]
+                let held = r.x >= q.x - 0.01 && r.y >= q.y - 0.01 && r.x + r.w <= q.x + q.w + 0.01 && r.y + r.h <= q.y + q.h + 0.01
+                if !held { dbg("${name} ${w}x${h}: child ${i} leaves its card") }
+                assert held
+            }
+        }
+    }
+}
+
+fn check_everywhere(name: str, s: glance.AppState) {
+    let sizes: [(f32, f32); 5] = [(960.0, 640.0), (480.0, 360.0), (819.0, 500.0), (820.0, 400.0), (1920.0, 1080.0)]
+    for size in sizes { check_fits(name, s, size.0, size.1) }
+}
+
+/// What `input` makes the view send.
+fn sent_by(s: glance.AppState, w: f32, h: f32, input: ui.Input) -> Vec<str> {
+    let p = Probe { s: s.clone() }
+    let scene = show(p, w, h)
+    scene.input_with(mut p, input, draw_probe, record)
+    std.mem.take(mut p.sent)
+}
+
+/// What a real pointer click in the middle of `key`'s button sends. Fails if something covers it.
+fn clicked_at(s: glance.AppState, w: f32, h: f32, key: ui.Id) -> Vec<str> {
+    let p = Probe { s: s.clone() }
+    let scene = show(p, w, h)
+    let .Some(r) = scene.rect_of(key.child("action")) else { return [] }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    scene.input_with(mut p, .Move { x, y }, draw_probe, record)
+    scene.input_with(mut p, .Down { x, y }, draw_probe, record)
+    scene.input_with(mut p, .Up { x, y }, draw_probe, record)
+    std.mem.take(mut p.sent)
+}
+
+fn clicked(s: glance.AppState, key: ui.Id) -> Vec<str> { clicked_at(s, 960.0, 640.0, key) }
+
+fn typed(s: glance.AppState, key: ui.KeyIn, mods: ui.Mods) -> Vec<str> { sent_by(s, 960.0, 640.0, .Key { key, mods }) }
+
+fn char_key(s: glance.AppState, ch: u32) -> Vec<str> { typed(s, .Char { ch }, ui.Mods {}) }
+
+fn sheet_key(row: str, name: str) -> ui.Id {
+    ui.key("root").child("sheet").child("middle").child("card").child(row).child(name)
+}
+
+fn status_key() -> ui.Id { ui.key("root").child("status").child("card").child("foot").child("retry") }
+
+// ---- Every state fits ----
+
+test "the live mirror fits at every size" {
+    check_everywhere("live", live())
+    check_everywhere("live with a photo", with_photo())
+    let starting = live()
+    starting.status = .Starting
+    starting.feed_w = 0
+    check_everywhere("starting", starting)
+}
+
+test "every status badge at once fits" {
+    let s = with_photo()
+    s.mirrored = false
+    s.frozen = true
+    s.pinned = true
+    s.hidden_from_share = true
+    s.zoom = 1.25
+    check_everywhere("badges", s)
+}
+
+test "the timer popover fits with presets and while editing" {
+    let s = with_photo()
+    s.popover = .Timer
+    check_everywhere("timer", s)
+    s.timer = .Custom { secs: 60 }
+    check_everywhere("custom", s)
+    s.timer_draft.editing = true
+    check_everywhere("editing", s)
+}
+
+test "the countdown fits" {
+    check_everywhere("countdown", counting())
+}
+
+test "ring lights and guides fit" {
+    let s = with_photo()
+    for light in RING_CHIPS {
+        for guide in GUIDE_CHIPS {
+            s.ring_light = light
+            s.guide = guide
+            check_fits("light", s, 960.0, 640.0)
+            check_fits("light", s, 480.0, 360.0)
+        }
+    }
+}
+
+test "the camera popover fits with none, one, several and many cameras" {
+    for n in [0u64, 1, 3, 9] {
+        let s = with_cameras(n)
+        if n == 0 { s.active_device = .None }
+        s.popover = .Camera
+        check_everywhere("cameras", s)
+    }
+}
+
+test "quick tools fit" {
+    let s = with_photo()
+    s.popover = .Tools
+    check_everywhere("tools", s)
+}
+
+test "the preview fits with and without its picture, wide or tall" {
+    let s = with_photo()
+    s.preview_open = true
+    s.toast = .Some(glance.Toast { message: "Photo copied", kind: .Success, started_ns: T0 })
+    check_everywhere("preview", s)
+    s.thumb = .Some(glance.Thumb { image: 7, width: 576, height: 1024 })
+    check_everywhere("tall preview", s)
+    s.thumb = .None
+    check_everywhere("preview without a picture", s)
+}
+
+test "the shortcuts sheet fits" {
+    let s = with_photo()
+    s.shortcuts_open = true
+    check_everywhere("shortcuts", s)
+}
+
+test "every camera problem fits, even with a long message" {
+    let long = ""
+    for _i in 0..20 { long.push("The device reported a fault. ") }
+    let problems: Vec<glance.CameraStatus> = [.PermissionDenied, .PermissionRestricted, .NoCamera, .Disconnected, .Error { message: long }]
+    for problem in problems {
+        let s = live()
+        s.feed_w = 0
+        s.status = problem.clone()
+        check_everywhere("problem", s)
+    }
+}
+
+// ---- What is drawn ----
+
+test "the picture is centred, keeps its shape, and covers or fits the window" {
+    let s = live()
+    let picture = ui.key("root").child("feed").child("picture")
+    let .Some(fill) = show(Probe { s: s.clone() }, 480.0, 360.0).rect_of(picture) else { assert false; return }
+    assert (fill.w - 640.0).abs() < 0.5 && (fill.h - 360.0).abs() < 0.5
+    assert (fill.x + 80.0).abs() < 0.5 && fill.y.abs() < 0.5
+    s.aspect = .Fit
+    let .Some(fit) = show(Probe { s }, 480.0, 360.0).rect_of(picture) else { assert false; return }
+    assert (fit.w - 480.0).abs() < 0.5 && (fit.h - 270.0).abs() < 0.5
+    assert fit.x.abs() < 0.5 && (fit.y - 45.0).abs() < 0.5
+}
+
+test "the shutter sits on the window's centre line" {
+    let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
+    for size in sizes {
+        let .Some(r) = show(Probe { s: live() }, size.0, size.1).rect_of(dock_key("shutter")) else { assert false; return }
+        assert (r.x + r.w * 0.5 - size.0 * 0.5).abs() < 0.5
+    }
+}
+
+test "the default mirror shows no badges, and the HUD leaves when idle" {
+    let badges = ui.key("root").child("top_layer").child("badges")
+    let s = live()
+    let w = show(Probe { s: s.clone() }, 960.0, 640.0)
+    let names: [str; 5] = ["true_view", "frozen", "pinned", "private", "zoom"]
+    for name in names { assert w.rect_of(badges.child(name)) is .None }
+    assert w.rect_of(dock_key("shutter")) is .Some(_)
+    s.now_ns += glance.HUD_IDLE_NS
+    let idle = show(Probe { s }, 960.0, 640.0)
+    assert idle.rect_of(dock_key("shutter")) is .None
+    assert frosted(idle) == 0
+}
+
+test "the light, guides, flash and countdown let clicks through" {
+    let s = counting()
+    s.ring_light = .Warm
+    s.guide = .EyeLine
+    s.flash_started_ns = .Some(s.now_ns)
+    assert s.flash_opacity() == 1.0
+    let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
+    for size in sizes {
+        assert clicked_at(s, size.0, size.1, dock_key("shutter")) == [name(.Shutter)]
+        assert clicked_at(s, size.0, size.1, dock_key("freeze", size.0 >= FULL_MIN_W)) == [name(.ToggleFreeze)]
+    }
+}
+
+test "names are cut on a character and zooms read plainly" {
+    assert shorten("Cámara", 6) == "Cámara"
+    assert shorten("Cámara 摄像头", 9) == "Cámara 摄像…"
+    assert shorten("", 3) == ""
+    assert zoom_label(1.0) == "1×"
+    assert zoom_label(1.1) == "1.1×"
+    assert zoom_label(1.25) == "1.25×"
+    assert zoom_label(2.5) == "2.5×"
+}
+
+// ---- Clicks ----
+
+test "a photo's time reads as a date, and other text stays" {
+    assert taken_at("2026-12-27-094100") == "27 Dec 2026, 09:41"
+    assert taken_at("2026-13-27-094100") == "2026-13-27-094100"
+    assert taken_at("yesterday") == "yesterday"
+}
+
+test "the countdown leaves the face in view" {
+    let .Some(r) = show(Probe { s: counting() }, 960.0, 640.0).rect_of(ui.key("root").child("countdown").child("disc")) else { assert false; return }
+    assert r.y > 640.0 * 0.55
+}
+
+test "the dock sends its messages at both sizes" {
+    let s = with_photo()
+    let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
+    for size in sizes {
+        let (w, h) = size
+        assert clicked_at(s, w, h, dock_key("thumb")) == [name(.OpenPreview)]
+        assert clicked_at(s, w, h, dock_key("mirror")) == [name(.ToggleMirror)]
+        assert clicked_at(s, w, h, dock_key("shutter")) == [name(.Shutter)]
+        assert clicked_at(s, w, h, dock_key("timer")) == [name(.TogglePopover { popover: .Timer })]
+        assert clicked_at(s, w, h, dock_key("freeze", w >= FULL_MIN_W)) == [name(.ToggleFreeze)]
+        assert clicked_at(s, w, h, dock_key("ring", w >= FULL_MIN_W)) == [name(.CycleRingLight)]
+        assert clicked_at(s, w, h, dock_key("more")) == [name(.TogglePopover { popover: .Tools })]
+    }
+    assert clicked(s, dock_key("guide")) == [name(.CycleGuide)]
+    assert clicked(s, dock_key("pin")) == [name(.TogglePin)]
+    assert clicked(s, dock_key("private")) == [name(.ToggleHideFromShare)]
+}
+
+test "badges undo what they show" {
+    let s = live()
+    s.mirrored = false
+    s.frozen = true
+    s.zoom = 1.5
+    let badges = ui.key("root").child("top_layer").child("badges")
+    assert clicked(s, badges.child("true_view")) == [name(.ToggleMirror)]
+    assert clicked(s, badges.child("frozen")) == [name(.ToggleFreeze)]
+    assert clicked(s, badges.child("zoom")) == [name(.SetZoom { zoom: 1.0 })]
+}
+
+test "the timer popover sends presets, and the stepper edits and sets" {
+    let s = live()
+    s.popover = .Timer
+    for preset in TIMER_CHIPS {
+        assert clicked(s, popover_key("presets", preset.label())) == [name(.SetTimer { preset })]
+    }
+    assert clicked(s, popover_key("presets", "Custom")) == [name(.EditCustomTimer)]
+    s.timer_draft.editing = true
+    assert clicked(s, popover_key("custom", "less")) == [name(.CustomTimerStep { delta: -1 })]
+    assert clicked(s, popover_key("custom", "more")) == [name(.CustomTimerStep { delta: 1 })]
+    assert clicked(s, popover_key("custom", "set")) == [name(.CommitCustomTimer)]
+}
+
+test "a popover takes clicks while it is still fading in" {
+    let p = Probe { s: live() }
+    let w = ui.Scene.open<glance.Msg>(512, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_probe)
+    p.s.popover = .Timer
+    w.invalidate()
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_probe)
+    w.input_with(mut p, .Tick { now_ns: 16 * glance.NS_PER_MS }, draw_probe, record)
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_probe)
+    w.input_with(mut p, .Activate { id: popover_key("presets", "3s").child("action") }, draw_probe, record)
+    assert p.sent == [name(.SetTimer { preset: .Sec3 })]
+}
+
+test "the camera popover picks and refreshes" {
+    let s = with_cameras(3)
+    assert clicked(s, ui.key("root").child("top_layer").child("capsule").child("camera")) == [name(.TogglePopover { popover: .Camera })]
+    assert clicked(s, ui.key("root").child("top_layer").child("capsule").child("help")) == [name(.ToggleShortcuts)]
+    s.popover = .Camera
+    assert clicked(s, popover_key("list", "camera_1")) == [name(.SelectCamera { index: 1 })]
+    assert clicked(s, popover_key("foot", "refresh")) == [name(.RefreshCameras)]
+}
+
+test "quick tools set each option, and the chosen half of a pair changes nothing" {
+    let s = live()
+    s.popover = .Tools
+    assert clicked(s, popover_key("zoom", "1.5×")) == [name(.SetZoom { zoom: 1.5 })]
+    assert clicked(s, popover_key("framing", "Fit")) == [name(.ToggleAspect)]
+    assert clicked(s, popover_key("framing", "Fill")) == [name(.Activity)]
+    assert clicked(s, popover_key("ring", "Warm")) == [name(.SetRingLight { light: .Warm })]
+    assert clicked(s, popover_key("guide", "Thirds")) == [name(.SetGuide { guide: .Thirds })]
+    assert clicked(s, popover_key("sound", "Muted")) == [name(.ToggleMute)]
+    assert clicked(s, popover_key("sound", "On")) == [name(.Activity)]
+    assert clicked_at(s, 480.0, 360.0, popover_key("window", "Pinned")) == [name(.TogglePin)]
+    assert clicked_at(s, 480.0, 360.0, popover_key("window", "Private")) == [name(.ToggleHideFromShare)]
+}
+
+test "a click outside closes a popover, and the dock still works beside it" {
+    let p = Probe { s: live() }
+    p.s.popover = .Timer
+    let w = show(p, 960.0, 640.0)
+    w.input_with(mut p, .Down { x: 200.0, y: 200.0 }, draw_probe, record)
+    w.input_with(mut p, .Up { x: 200.0, y: 200.0 }, draw_probe, record)
+    assert p.sent == [name(.ClosePopover)]
+    assert clicked(p.s, dock_key("mirror")) == [name(.ToggleMirror)]
+}
+
+test "the preview's buttons send their messages at both sizes" {
+    let s = with_photo()
+    s.preview_open = true
+    let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
+    for size in sizes {
+        let (w, h) = size
+        assert clicked_at(s, w, h, sheet_key("actions", "copy")) == [name(.CopyPhoto)]
+        assert clicked_at(s, w, h, sheet_key("actions", "reveal")) == [name(.RevealPhoto)]
+        assert clicked_at(s, w, h, sheet_key("actions", "save")) == [name(.SavePhotoAs)]
+        assert clicked_at(s, w, h, sheet_key("actions", "delete")) == [name(.DeletePhoto)]
+        assert clicked_at(s, w, h, sheet_key("actions", "done")) == [name(.ClosePreview)]
+    }
+}
+
+test "camera problems offer the way out" {
+    let s = live()
+    s.status = .PermissionDenied
+    assert clicked(s, status_key()) == [name(.OpenPrivacySettings)]
+    let retry: Vec<glance.CameraStatus> = [.NoCamera, .Disconnected, .Error { message: "Busy" }]
+    for status in retry {
+        s.status = status.clone()
+        assert clicked(s, status_key()) == [name(.RetryCamera)]
+    }
+}
+
+// ---- Keys ----
+
+test "shortcuts send their messages" {
+    let s = with_photo()
+    assert typed(s, .Space, ui.Mods {}) == [name(.Shutter)]
+    assert typed(s, .Enter, ui.Mods {}) == [name(.Shutter)]
+    assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]
+    assert char_key(s, 'm') == [name(.ToggleMirror)]
+    assert char_key(s, 'M') == [name(.ToggleMirror)]
+    assert typed(s, .Char { ch: 'M' }, ui.Mods { shift: true }) == [name(.ToggleMirror)]
+    assert char_key(s, 'f') == [name(.ToggleFreeze)]
+    assert char_key(s, 't') == [name(.TogglePopover { popover: .Timer })]
+    assert char_key(s, 'p') == [name(.TogglePin)]
+    assert char_key(s, 'h') == [name(.ToggleHideFromShare)]
+    assert char_key(s, 'l') == [name(.CycleRingLight)]
+    assert char_key(s, 'g') == [name(.CycleGuide)]
+    assert char_key(s, 'a') == [name(.ToggleAspect)]
+    assert char_key(s, 'c') == [name(.NextCamera)]
+    assert char_key(s, 's') == [name(.ToggleMute)]
+    for i in 0..TIMER_CHIPS.len() { assert char_key(s, '0' + i.to_u32()) == [name(.SetTimer { preset: TIMER_CHIPS[i] })] }
+    for mods in [ui.Mods {}, ui.Mods { shift: true }] {
+        assert typed(s, .Char { ch: '?' }, mods) == [name(.ToggleShortcuts)]
+        assert typed(s, .Char { ch: '+' }, mods) == [name(.ZoomStep { steps: 1 })]
+        assert typed(s, .Char { ch: '=' }, mods) == [name(.ZoomStep { steps: 1 })]
+    }
+    assert char_key(s, '-') == [name(.ZoomStep { steps: -1 })]
+    let cmd = ui.Mods { cmd: true }
+    assert typed(s, .Char { ch: 'c' }, cmd) == [name(.CopyPhoto)]
+    assert typed(s, .Char { ch: 's' }, cmd) == [name(.SavePhotoAs)]
+    assert typed(s, .Char { ch: 'q' }, cmd) == [name(.Quit)]
+}
+
+test "Space still takes a photo after another button was clicked" {
+    let p = Probe { s: live() }
+    let w = show(p, 960.0, 640.0)
+    let .Some(r) = w.rect_of(dock_key("mirror")) else { assert false; return }
+    w.input_with(mut p, .Down { x: r.x + 20.0, y: r.y + 10.0 }, draw_probe, record)
+    w.input_with(mut p, .Up { x: r.x + 20.0, y: r.y + 10.0 }, draw_probe, record)
+    w.input_with(mut p, .Key { key: .Space }, draw_probe, record)
+    assert p.sent == [name(.ToggleMirror), name(.Shutter)]
+}
+
+test "editing the custom timer types digits instead of shortcuts" {
+    let s = live()
+    s.popover = .Timer
+    s.timer_draft.editing = true
+    assert char_key(s, 'm').is_empty()
+    assert typed(s, .Space, ui.Mods {}).is_empty()
+    assert typed(s, .Enter, ui.Mods {}) == [name(.CommitCustomTimer)]
+    assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]
+    // "15" is complete, so a digit starts over; "2" is not.
+    assert char_key(s, '4') == [name(.CustomTimerText { text: "4" })]
+    assert typed(s, .Backspace, ui.Mods {}) == [name(.CustomTimerText { text: "1" })]
+    s.timer_draft.text = "2"
+    assert char_key(s, '4') == [name(.CustomTimerText { text: "24" })]
+}
+
+test "the focused custom field takes each digit once, and Enter still sets the timer" {
+    let p = Probe { s: live() }
+    p.s.popover = .Timer
+    p.s.timer_draft = glance.TimerDraft { editing: true, text: "2", secs: 2 }
+    let w = show(p, 960.0, 640.0)
+    let .Some(r) = w.rect_of(popover_key("custom", "seconds")) else { assert false; return }
+    w.input_with(mut p, .Down { x: r.x + r.w - 4.0, y: r.y + r.h * 0.5 }, draw_probe, record)
+    w.input_with(mut p, .Up { x: r.x + r.w - 4.0, y: r.y + r.h * 0.5 }, draw_probe, record)
+    assert p.sent.is_empty()
+    w.input_with(mut p, .Commit { text: "4" }, draw_probe, record)
+    assert p.sent == [name(.CustomTimerText { text: "24" })]
+    p.sent.clear()
+    w.input_with(mut p, .Key { key: .Enter }, draw_probe, record)
+    assert p.sent == [name(.CommitCustomTimer)]
+}
+
+test "sheets take the keyboard" {
+    let s = with_photo()
+    s.preview_open = true
+    let cmd = ui.Mods { cmd: true }
+    assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]
+    assert typed(s, .Char { ch: 'c' }, cmd) == [name(.CopyPhoto)]
+    assert typed(s, .Char { ch: 's' }, cmd) == [name(.SavePhotoAs)]
+    assert typed(s, .Space, ui.Mods {}) == [name(.ClosePreview)]
+    assert char_key(s, 'm').is_empty()
+    s.shortcuts_open = true
+    assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]
+    assert char_key(s, '?') == [name(.ToggleShortcuts)]
+    assert typed(s, .Char { ch: 'c' }, cmd).is_empty()
+}

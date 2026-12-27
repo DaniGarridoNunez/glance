@@ -1,0 +1,77 @@
+/// Photos on disk, and the desktop services that use them.
+///
+/// Everything goes through `std.sys.Fs`, `std.sys.Env` and `ui.desktop.Host`, so tests run it on
+/// `std.sys.MemFs` and `ui.desktop.Host.Memory`.
+namespace glance.storage
+
+/// Names tried for photos taken in the same second.
+const MAX_NAME_TRIES: u64 = 1000
+
+/// Where photos go: `Pictures/Glance` in the home folder. Without one, `Glance` in the temporary
+/// folder, which macOS keeps private to each user; never a folder that other users can read.
+/// `.None` when there is neither.
+pub fn photos_dir(home: str, tmp: str) -> Option<str> {
+    if !home.is_empty() { return .Some("${trim_slashes(home)}/Pictures/Glance") }
+    if !tmp.is_empty() { return .Some("${trim_slashes(tmp)}/Glance") }
+    .None
+}
+
+fn trim_slashes(dir: str) -> view str {
+    let end = dir.len()
+    while end > 0 && dir.byte(end - 1) == '/' { end -= 1 }
+    dir[0..end]
+}
+
+pub fn resolve_photos_dir() -> Option<str> needs { std.sys.Env } {
+    photos_dir(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("TMPDIR") ?? "")
+}
+
+/// `suffix` counts the names already taken: 0 gives "Glance-X.png", 1 gives "Glance-X-2.png".
+pub fn format_filename(timestamp_label: str, suffix: u64) -> str {
+    if suffix == 0 { "Glance-${timestamp_label}.png" } else { "Glance-${timestamp_label}-${suffix + 1}.png" }
+}
+
+/// The first free `(full_path, file_name)` in `dir`. After `MAX_NAME_TRIES`, or when `dir` can't be
+/// read, the name may be taken; `save_photo_png` checks before writing.
+pub fn choose_unique_path(dir: str, timestamp_label: str) -> (str, str) needs { std.sys.Fs } {
+    let suffix: u64 = 0
+    while suffix + 1 < MAX_NAME_TRIES && (std.sys.Fs.exists(std.path.join(dir, format_filename(timestamp_label, suffix))) ?? false) {
+        suffix += 1
+    }
+    let name = format_filename(timestamp_label, suffix)
+    (std.path.join(dir, name), name)
+}
+
+/// Writes `png` to a new file in `dir`, making `dir` if needed. Never replaces a photo.
+/// `timestamp_label` becomes part of the file name, so it must not contain "/".
+pub fn save_photo_png(dir: str, timestamp_label: str, png: [u8], width: u32, height: u32) -> glance.CapturedPhoto needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let (path, file_name) = choose_unique_path(dir, timestamp_label)
+    if std.sys.Fs.exists(path)? { fail std.sys.io_of(std.os.EEXIST, path) }
+    std.sys.Fs.write_atomic(path, png)?
+    glance.CapturedPhoto { path, file_name, width, height, size_bytes: png.len(), timestamp_label: timestamp_label.clone() }
+}
+
+pub fn delete_photo(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+
+pub fn copy_photo_to_clipboard(path: str) needs { std.sys.Fs, ui.desktop.Host } fails { std.sys.IoError, ui.desktop.Error } {
+    ui.desktop.clipboard_write_png(std.sys.Fs.read(path)?)?
+}
+
+/// Shows the photo in Finder. `path` must be absolute.
+pub fn reveal_photo(path: str) needs { ui.desktop.Host } fails { ui.desktop.Error } { ui.desktop.reveal_file(path)? }
+
+/// Asks where to save a copy, starting in `default_dir`, and returns the path chosen; `.None` when
+/// the user cancels. The save dialog has already asked before replacing a file.
+pub fn save_photo_as(src_path: str, default_name: str, default_dir: str) -> Option<str> needs { std.sys.Fs, ui.desktop.Host } fails { std.sys.IoError, ui.desktop.Error } {
+    let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions {
+        title: .Some("Save Photo As")
+        prompt: .Some("Save")
+        directory: .Some(default_dir.clone())
+        default_name: .Some(default_name.clone())
+        allowed_extensions: ["png"]
+    })?
+    let .Some(dest) = move picked else { return .None }
+    std.sys.Fs.write_atomic(dest, std.sys.Fs.read(src_path)?)?
+    .Some(move dest)
+}

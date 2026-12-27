@@ -1,0 +1,487 @@
+/// The bridge in demo mode, `CameraHost.Live` over it, and `CameraHost.Fake`. Nothing here leaves
+/// demo mode on the real bridge, so no test can reach a camera.
+namespace glance.camera
+
+priv const PNG_MAGIC: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+priv struct Shot {
+    px: Vec<u8>
+    w: u32
+    h: u32
+    generation: u64
+}
+
+/// The current picture, straight from `CameraSys`.
+priv fn grab(cam: u64) -> Shot needs { CameraSys } {
+    let none: Vec<u8> = []
+    let (w, h, generation): (u32, u32, u64) = (0, 0, 0)
+    assert CameraSys.copy_frame_bgra(cam, mut none.view_of_mut(), 0, mut w, mut h, mut generation) == ERR_BUFFER_TOO_SMALL
+    let px = Vec.filled<u8>(rgba_len(w, h), 7)
+    assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 0, mut w, mut h, mut generation) == OK
+    Shot { px, w, h, generation }
+}
+
+priv fn demo_cam() -> u64 needs { CameraSys } {
+    let cam = CameraSys.create()
+    assert cam != 0
+    CameraSys.set_demo_mode(cam, true)
+    cam
+}
+
+/// The four channels of a pixel, in the order they are stored.
+priv fn pixel(px: Vec<u8>, w: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let at = rgba_len(y * w + x, 1)
+    (px[at], px[at + 1], px[at + 2], px[at + 3])
+}
+
+/// Whether `b` is `a` turned left to right.
+priv fn is_flipped(a: Shot, b: Shot) -> bool {
+    if a.w != b.w || a.h != b.h { return false }
+    for y in 0..a.h {
+        for x in 0..a.w {
+            if pixel(a.px, a.w, x, y) != pixel(b.px, b.w, a.w - 1 - x, y) { return false }
+        }
+    }
+    true
+}
+
+/// How bright the left and the right half are, added up.
+priv fn halves(s: Shot) -> (u64, u64) {
+    let (left, right): (u64, u64) = (0, 0)
+    for y in 0..s.h {
+        for x in 0..s.w {
+            let p = pixel(s.px, s.w, x, y)
+            let light = p.0.to_u64() + p.1.to_u64() + p.2.to_u64()
+            if x < s.w / 2 { left = left + light } else { right = right + light }
+        }
+    }
+    (left, right)
+}
+
+/// Whether `small` is the middle of `big`.
+priv fn is_centre_of(small: Shot, big: Shot) -> bool {
+    let (dx, dy) = ((big.w - small.w) / 2, (big.h - small.h) / 2)
+    for y in 0..small.h {
+        for x in 0..small.w {
+            if pixel(small.px, small.w, x, y) != pixel(big.px, big.w, x + dx, y + dy) { return false }
+        }
+    }
+    true
+}
+
+priv fn is_opaque(px: Vec<u8>) -> bool {
+    for i in 0..px.len() / 4 {
+        if px[i * 4 + 3] != 255 { return false }
+    }
+    true
+}
+
+priv fn starts_like_png(png: Vec<u8>) -> bool { png.len() > 8 && std.bytes.cmp(png[0..8], PNG_MAGIC) == .Equal }
+
+// ---- The bridge ----
+
+test "a demo frame is opaque, asymmetric and depends only on its arguments" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        CameraSys.set_mirrored(cam, false)
+        let (w, h): (u32, u32) = (0, 0)
+        assert CameraSys.frame_dims(cam, mut w, mut h) == ERR_NO_FRAME
+        assert CameraSys.render_demo_frame(cam, 160, 90, 5_000_000) == OK
+        assert CameraSys.frame_dims(cam, mut w, mut h) == OK && w == 160 && h == 90
+        let first = grab(cam)
+        assert first.w == 160 && first.h == 90 && first.generation == 1
+        assert is_opaque(first.px)
+        // The key light is on the right of the raw frame, and it is warm: more red than blue.
+        let (left, right) = halves(first)
+        assert left > 0 && right > left
+        let light = pixel(first.px, 160, 135, 19)
+        assert light.2 > 240 && light.2 > light.0
+
+        assert CameraSys.render_demo_frame(cam, 160, 90, 1_900_000_000) == OK
+        let later = grab(cam)
+        assert later.generation == 2 && later.px != first.px
+        assert CameraSys.render_demo_frame(cam, 160, 90, 5_000_000) == OK
+        assert grab(cam).px == first.px
+    }
+}
+
+test "demo frames refuse odd, tiny and huge sides, and a camera that is not in demo mode" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.render_demo_frame(cam, 161, 90, 0) == ERR_INVALID
+        assert CameraSys.render_demo_frame(cam, 160, 14, 0) == ERR_INVALID
+        assert CameraSys.render_demo_frame(cam, 4098, 90, 0) == ERR_INVALID
+        assert CameraSys.render_demo_frame(cam, 16, 16, 0) == OK
+        CameraSys.set_demo_mode(cam, false)
+        assert CameraSys.render_demo_frame(cam, 160, 90, 0) == ERR_INVALID
+        let (w, h): (u32, u32) = (0, 0)
+        assert CameraSys.frame_dims(cam, mut w, mut h) == ERR_NO_FRAME
+    }
+}
+
+test "mirroring turns the picture left to right" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.render_demo_frame(cam, 160, 90, 0) == OK
+        let mirrored = grab(cam)
+        CameraSys.set_mirrored(cam, false)
+        let raw = grab(cam)
+        assert raw.generation == mirrored.generation + 1
+        assert raw.px != mirrored.px
+        assert is_flipped(raw, mirrored)
+        let (left, right) = halves(mirrored)
+        assert left > right
+        // Setting what is already set changes nothing.
+        CameraSys.set_mirrored(cam, false)
+        assert CameraSys.frame_generation(cam) == raw.generation
+    }
+}
+
+test "zoom crops the centre and is clamped" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.render_demo_frame(cam, 320, 180, 0) == OK
+        let whole = grab(cam)
+        assert CameraSys.set_zoom(cam, 2.0) == 2.0
+        let half = grab(cam)
+        assert half.w == 160 && half.h == 90 && half.generation == whole.generation + 1
+        assert is_centre_of(half, whole)
+        // Rounded down to even, and exact where the float division falls just short.
+        assert CameraSys.set_zoom(cam, 1.6) == 1.6
+        let (w, h): (u32, u32) = (0, 0)
+        assert CameraSys.frame_dims(cam, mut w, mut h) == OK && w == 200 && h == 112
+        assert CameraSys.set_zoom(cam, 0.5) == 1.0
+        assert CameraSys.set_zoom(cam, 5.0) == 2.5
+        assert CameraSys.frame_dims(cam, mut w, mut h) == OK && w == 128 && h == 72
+        assert CameraSys.set_zoom(cam, 0.0 / 0.0) == 2.5
+    }
+}
+
+test "a frozen frame stays, and can still be mirrored and zoomed" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.set_frozen(cam, true) == ERR_NO_FRAME
+        assert CameraSys.render_demo_frame(cam, 160, 90, 0) == OK
+        assert CameraSys.set_frozen(cam, true) == OK
+        let still = grab(cam)
+        assert CameraSys.render_demo_frame(cam, 160, 90, 1_900_000_000) == OK
+        assert CameraSys.frame_generation(cam) == still.generation
+        assert grab(cam).px == still.px
+
+        let _ = CameraSys.drain_wake(cam)
+        CameraSys.set_mirrored(cam, false)
+        let turned = grab(cam)
+        assert turned.generation == still.generation + 1 && is_flipped(turned, still)
+        assert CameraSys.drain_wake(cam) == EVENT_FRAME
+        assert CameraSys.set_zoom(cam, 2.0) == 2.0
+        let close = grab(cam)
+        assert close.generation == turned.generation + 1 && is_centre_of(close, turned)
+        assert CameraSys.drain_wake(cam) == EVENT_FRAME
+
+        assert CameraSys.set_frozen(cam, false) == OK
+        assert CameraSys.render_demo_frame(cam, 160, 90, 1_900_000_000) == OK
+        assert CameraSys.frame_generation(cam) == close.generation + 1
+    }
+}
+
+test "copying checks the stride and the buffer" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.render_demo_frame(cam, 32, 16, 0) == OK
+        let tight = grab(cam)
+        let (w, h, generation): (u32, u32, u64) = (0, 0, 0)
+        // 16 rows of 140 bytes, the last without its padding.
+        let px = Vec.filled<u8>(15 * 140 + 128, 7)
+        assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 124, mut w, mut h, mut generation) == ERR_INVALID
+        assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 130, mut w, mut h, mut generation) == ERR_INVALID
+        assert CameraSys.copy_frame_bgra(cam, mut px.items.slice_mut(0, 15 * 140 + 127), 140, mut w, mut h, mut generation) == ERR_BUFFER_TOO_SMALL
+        assert w == 32 && h == 16 && px[0] == 7
+        assert CameraSys.copy_frame_bgra(cam, mut px.view_of_mut(), 140, mut w, mut h, mut generation) == OK
+        for y in 0..16u64 {
+            assert std.bytes.cmp(px[y * 140..y * 140 + 128], tight.px[y * 128..y * 128 + 128]) == .Equal
+            assert y == 15 || px[y * 140 + 128] == 7
+        }
+    }
+}
+
+test "a photo is the picture on screen, as a png" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        let (token, len, w, h): (u64, u64, u32, u32) = (7, 7, 7, 7)
+        assert CameraSys.capture_png(cam, mut token, mut len, mut w, mut h) == ERR_NO_FRAME
+        assert token == 0 && len == 0 && w == 0 && h == 0
+
+        assert CameraSys.render_demo_frame(cam, 320, 180, 0) == OK
+        assert CameraSys.set_zoom(cam, 2.0) == 2.0
+        let shown = grab(cam)
+        assert CameraSys.capture_png(cam, mut token, mut len, mut w, mut h) == OK
+        assert token != 0 && w == 160 && h == 90
+        let short = Vec.filled<u8>(len - 1, 0)
+        assert CameraSys.copy_bytes(token, mut short.view_of_mut()) == 0
+        let png = Vec.filled<u8>(len, 0)
+        assert CameraSys.copy_bytes(token, mut png.view_of_mut()) == len
+        assert starts_like_png(png)
+
+        // Decoded, it holds the same pixels, with red and blue where they belong.
+        let photo = image.png_decode(png, image.Caps {}, .Libpng)?
+        assert photo.w == 160 && photo.h == 90
+        swap_red_blue(mut photo.pixels)
+        assert photo.pixels == shown.px
+
+        CameraSys.free_bytes(token)
+        assert CameraSys.copy_bytes(token, mut png.view_of_mut()) == 0
+        CameraSys.free_bytes(token)
+    }
+}
+
+test "destroying the camera frees its photos" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        assert CameraSys.render_demo_frame(cam, 32, 32, 0) == OK
+        let (token, len, w, h): (u64, u64, u32, u32) = (0, 0, 0, 0)
+        assert CameraSys.capture_png(cam, mut token, mut len, mut w, mut h) == OK
+        CameraSys.destroy(cam)
+        let png = Vec.filled<u8>(len, 0)
+        assert CameraSys.copy_bytes(token, mut png.view_of_mut()) == 0
+        assert CameraSys.wake_fd(cam) == -1
+        CameraSys.destroy(cam)
+    }
+}
+
+test "a thumbnail fits the edge, keeps the aspect and is opaque rgba" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        CameraSys.set_mirrored(cam, false)
+        let (w, h): (u32, u32) = (0, 0)
+        let px = Vec.filled<u8>(rgba_len(64, 64), 0)
+        assert CameraSys.copy_thumb_rgba(cam, 64, mut px.view_of_mut(), mut w, mut h) == ERR_NO_FRAME
+        assert CameraSys.render_demo_frame(cam, 320, 180, 0) == OK
+        assert CameraSys.copy_thumb_rgba(cam, 64, mut px.view_of_mut(), mut w, mut h) == OK
+        assert w == 64 && h == 36
+        px.truncate(rgba_len(w, h))
+        assert is_opaque(px)
+        // The key light again: red comes first now.
+        let light = pixel(px, w, 54, 7)
+        assert light.0 > 240 && light.0 > light.2
+
+        // Upright pictures are bound by their height, small ones are never blown up, and a short
+        // buffer is told what it needs.
+        assert CameraSys.render_demo_frame(cam, 90, 160, 0) == OK
+        assert CameraSys.copy_thumb_rgba(cam, 80, mut px.items.slice_mut(0, 8), mut w, mut h) == ERR_BUFFER_TOO_SMALL
+        assert w == 45 && h == 80
+        assert CameraSys.copy_thumb_rgba(cam, 2048, mut px.items.slice_mut(0, 8), mut w, mut h) == ERR_BUFFER_TOO_SMALL
+        assert w == 90 && h == 160
+    }
+}
+
+test "the thumbnail stays with the last photo" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.render_demo_frame(cam, 64, 64, 0) == OK
+        let (token, len, w, h): (u64, u64, u32, u32) = (0, 0, 0, 0)
+        assert CameraSys.capture_png(cam, mut token, mut len, mut w, mut h) == OK
+        CameraSys.free_bytes(token)
+        let photo = grab(cam)
+        assert CameraSys.render_demo_frame(cam, 128, 64, 1_900_000_000) == OK
+        let px = Vec.filled<u8>(rgba_len(64, 64), 0)
+        assert CameraSys.copy_thumb_rgba(cam, 64, mut px.view_of_mut(), mut w, mut h) == OK
+        assert w == 64 && h == 64
+        swap_red_blue(mut px)
+        assert px == photo.px
+    }
+}
+
+test "waking coalesces events and draining clears them" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.wake_fd(cam) >= 0
+        let _ = CameraSys.drain_wake(cam)
+        assert CameraSys.drain_wake(cam) == 0
+        for i in 0..100u64 { assert CameraSys.render_demo_frame(cam, 16, 16, i * 1_000_000) == OK }
+        assert CameraSys.drain_wake(cam) == EVENT_FRAME
+        assert CameraSys.drain_wake(cam) == 0
+        assert CameraSys.start(cam) == OK
+        assert CameraSys.render_demo_frame(cam, 16, 16, 0) == OK
+        assert CameraSys.drain_wake(cam) == EVENT_FRAME | EVENT_SESSION
+        assert CameraSys.start(cam) == OK
+        assert CameraSys.drain_wake(cam) == 0
+    }
+}
+
+test "the demo cameras can be listed and switched" {
+    provide { CameraSys } {
+        let cam = demo_cam()
+        defer CameraSys.destroy(cam)
+        assert CameraSys.device_count(cam) == 2 && CameraSys.refresh_devices(cam) == 2
+        assert CameraSys.active_device_index(cam) == 0
+        assert device_id(cam, 0) == "demo-0" && device_id(cam, 1) == "demo-1"
+        assert device_name(cam, 0) != "" && device_id(cam, 2) == ""
+        assert CameraSys.render_demo_frame(cam, 16, 16, 0) == OK
+        assert CameraSys.set_frozen(cam, true) == OK
+        let _ = CameraSys.drain_wake(cam)
+        assert CameraSys.select_device(cam, 1) == OK
+        assert CameraSys.active_device_index(cam) == 1
+        assert CameraSys.drain_wake(cam) == EVENT_DEVICES
+        assert CameraSys.select_device(cam, 2) == ERR_NO_DEVICE
+        // Switching unfroze it.
+        let before = CameraSys.frame_generation(cam)
+        assert CameraSys.render_demo_frame(cam, 16, 16, 0) == OK
+        assert CameraSys.frame_generation(cam) == before + 1
+    }
+}
+
+test "a timestamp is safe in a file name" {
+    provide { CameraSys } {
+        let none: Vec<u8> = []
+        assert CameraSys.local_timestamp(mut none.view_of_mut()) == 17
+        let short = Vec.filled<u8>(16, 7)
+        assert CameraSys.local_timestamp(mut short.view_of_mut()) == 17 && short[0] == 7
+        let out = Vec.filled<u8>(17, 0)
+        assert CameraSys.local_timestamp(mut out.view_of_mut()) == 17
+        assert looks_like_stamp(out)
+    }
+}
+
+/// `YYYY-MM-DD-HHMMSS`
+priv fn looks_like_stamp(text: Vec<u8>) -> bool {
+    if text.len() != 17 { return false }
+    for i in 0..text.len() {
+        let dash = i == 4 || i == 7 || i == 10
+        let digit = text[i] >= '0' && text[i] <= '9'
+        if dash && text[i] != '-' || !dash && !digit { return false }
+    }
+    true
+}
+
+// ---- CameraHost.Live ----
+
+test "the live host runs the demo from open to close" {
+    provide { CameraSys, CameraHost.Live } {
+        assert CameraHost.status_snapshot() == .Error { message: "The camera is not open." }
+        assert CameraHost.wake_fd().is_none() && CameraHost.list_devices().len() == 0
+        assert (try CameraHost.start()) == .Err(CameraError.Invalid)
+
+        CameraHost.open(true)?
+        assert CameraHost.wake_fd().is_some()
+        assert CameraHost.permission_status() == .Authorized
+        assert CameraHost.status_snapshot() == .Starting
+        assert CameraHost.list_devices().len() == 2 && CameraHost.active_device_index() == .Some(0)
+        let _ = CameraHost.drain_wake()
+        CameraHost.request_permission()?
+        CameraHost.start()?
+        assert CameraHost.is_running() && CameraHost.status_snapshot() == .Live
+        assert CameraHost.drain_wake() == CameraEvents { session: true }
+
+        let pixels: Vec<u8> = []
+        assert (try CameraHost.copy_frame_bgra(mut pixels)) == .Err(CameraError.NoFrame)
+        assert (try CameraHost.set_frozen(true)) == .Err(CameraError.NoFrame)
+        CameraHost.render_demo_frame(128, 72, 0)?
+        assert CameraHost.drain_wake() == CameraEvents { frame: true }
+        let info = CameraHost.copy_frame_bgra(mut pixels)?
+        assert info == FrameInfo { width: 128, height: 72, generation: CameraHost.frame_generation() }
+        assert pixels.len() == 128 * 72 * 4
+
+        // The same buffer shrinks and grows with the picture.
+        assert CameraHost.set_zoom(2.0) == 2.0 && CameraHost.frame_dims() == (64, 36)
+        let _ = CameraHost.copy_frame_bgra(mut pixels)?
+        assert pixels.len() == 64 * 36 * 4
+        let photo = CameraHost.capture_png()?
+        assert starts_like_png(photo.png) && photo.width == 64 && photo.height == 36
+        let thumb = CameraHost.copy_thumb_rgba(32)?
+        assert thumb.width == 32 && thumb.height == 18 && thumb.rgba.len() == 32 * 18 * 4
+        assert CameraHost.set_zoom(1.0) == 1.0
+        let _ = CameraHost.copy_frame_bgra(mut pixels)?
+        assert pixels.len() == 128 * 72 * 4
+
+        CameraHost.select_device(1)?
+        assert CameraHost.active_device_index() == .Some(1)
+        assert (try CameraHost.select_device(9)) == .Err(CameraError.NoDevice)
+        assert looks_like_stamp(std.bytes.of_str(CameraHost.local_timestamp()))
+        CameraHost.play_tick_sound()
+        CameraHost.stop()
+        assert !CameraHost.is_running() && CameraHost.frame_dims() == (128, 72)
+        CameraHost.close()
+        CameraHost.close()
+        assert CameraHost.wake_fd().is_none() && CameraHost.frame_generation() == 0
+    }
+}
+
+// ---- CameraHost.Fake ----
+
+test "the fake host behaves like the demo" {
+    provide { CameraHost.Fake } {
+        CameraHost.open(true)?
+        CameraHost.start()?
+        assert CameraHost.status_snapshot() == .Live
+        let pixels: Vec<u8> = []
+        assert (try CameraHost.copy_frame_bgra(mut pixels)) == .Err(CameraError.NoFrame)
+        CameraHost.render_demo_frame(32, 16, 0)?
+        assert CameraHost.drain_wake() == CameraEvents { frame: true, session: true }
+        assert !CameraHost.drain_wake().any()
+
+        let info = CameraHost.copy_frame_bgra(mut pixels)?
+        let mirrored = Shot { px: pixels.clone(), w: info.width, h: info.height, generation: info.generation }
+        CameraHost.set_mirrored(false)
+        info = CameraHost.copy_frame_bgra(mut pixels)?
+        let raw = Shot { px: pixels.clone(), w: info.width, h: info.height, generation: info.generation }
+        assert raw.generation == mirrored.generation + 1 && is_flipped(raw, mirrored) && is_opaque(raw.px)
+
+        CameraHost.set_frozen(true)?
+        CameraHost.render_demo_frame(32, 16, 500_000_000)?
+        assert CameraHost.frame_generation() == raw.generation
+        assert CameraHost.set_zoom(2.0) == 2.0
+        info = CameraHost.copy_frame_bgra(mut pixels)?
+        let close = Shot { px: pixels.clone(), w: info.width, h: info.height, generation: info.generation }
+        assert close.w == 16 && close.h == 8 && is_centre_of(close, raw)
+        assert CameraHost.set_zoom(0.5) == 1.0 && CameraHost.set_zoom(5.0) == 2.5
+        assert CameraHost.set_zoom(1.0) == 1.0
+
+        let photo = CameraHost.capture_png()?
+        assert starts_like_png(photo.png) && photo.width == 32 && photo.height == 16
+        let thumb = CameraHost.copy_thumb_rgba(16)?
+        assert thumb.width == 16 && thumb.height == 8 && is_opaque(thumb.rgba)
+        assert looks_like_stamp(std.bytes.of_str(CameraHost.local_timestamp()))
+    }
+}
+
+test "the fake host can be steered into every state" {
+    provide { CameraHost.Fake } {
+        CameraHost.open(false)?
+        assert CameraHost.status_snapshot() == .Starting
+        CameraFake.camera({ mut f => f.permission = .Denied })
+        assert CameraHost.status_snapshot() == .PermissionDenied
+        assert (try CameraHost.start()) == .Err(CameraError.NotAllowed)
+        CameraFake.camera({ mut f => f.permission = .Restricted })
+        assert CameraHost.status_snapshot() == .PermissionRestricted
+        CameraFake.camera({ mut f => { f.permission = .Authorized; f.devices.clear(); f.active = .None } })
+        assert (try CameraHost.start()) == .Err(CameraError.NoDevice)
+        assert CameraHost.status_snapshot() == .NoCamera
+        CameraFake.camera({ mut f => f.session = SESSION_DISCONNECTED })
+        assert CameraHost.status_snapshot() == .Disconnected
+        CameraFake.camera({ mut f => { f.session = SESSION_ERROR; f.error = "In use." } })
+        assert CameraHost.status_snapshot() == .Error { message: "In use." }
+
+        CameraFake.camera({ mut f => { f.raw_w = 16; f.raw_h = 16; f.capture_error = .Some(CameraError.System { message: "Full." }) } })
+        assert (try CameraHost.capture_png()).err() == .Some(CameraError.System { message: "Full." })
+        CameraFake.camera({ mut f => { assert f.calls == ["open false", "start", "start", "capture_png"] } })
+        assert (try CameraHost.render_demo_frame(16, 16, 0)) == .Err(CameraError.Invalid)
+    }
+}
+
+test "an error says what to show" {
+    assert CameraError.NotAllowed.status() == .PermissionDenied
+    assert CameraError.NoDevice.status() == .NoCamera
+    assert CameraError.NoUsageText.status() == .Error { message: "Open Glance as an app to use the camera." }
+    assert CameraError.System { message: "Oh." }.message() == "Oh."
+    assert CameraEvents.from_bits(EVENT_DEVICES | EVENT_PERMISSION) == CameraEvents { devices: true, permission: true }
+}

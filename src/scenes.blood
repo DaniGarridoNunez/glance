@@ -1,0 +1,99 @@
+/// Fixed states of the app, drawn off screen into PNGs for looking at.
+namespace glance.scenes
+
+/// The moment every scene shows. Frames depend only on this, so renders repeat exactly.
+const NOW_NS: u64 = 100_000_000_000
+
+pub const NAMES: [str; 11] = [
+    "default", "trueview", "timer", "custom_timer", "countdown", "ringlight",
+    "eyeline", "preview", "shortcuts", "permission", "tools",
+]
+
+/// The state of scene `name`, without its pictures; `.None` when there is no such scene.
+pub fn state_of(name: str) -> Option<glance.AppState> {
+    let s = glance.AppState { status: .Live, ..glance.AppState.new(NOW_NS) }
+    match name {
+        "default" => ()
+        "trueview" => { s.mirrored = false }
+        "timer" => {
+            s.timer = .Sec5
+            s.popover = .Timer
+        }
+        "custom_timer" => {
+            s.popover = .Timer
+            s.timer_draft = glance.TimerDraft { editing: true }
+        }
+        "countdown" => {
+            s.timer = .Sec3
+            s.countdown = .Some(glance.Countdown.new(3, NOW_NS - 1_250_000_000))
+        }
+        "ringlight" => { s.ring_light = .Warm }
+        "eyeline" => { s.guide = .EyeLine }
+        "preview" => {
+            s.last_photo = .Some(glance.CapturedPhoto {
+                path: "/nowhere/Glance-2026-12-27-094100.png", file_name: "Glance-2026-12-27-094100.png"
+                width: glance.live.DEMO_W, height: glance.live.DEMO_H, size_bytes: 1_240_000, timestamp_label: "2026-12-27-094100"
+            })
+            s.preview_open = true
+        }
+        "shortcuts" => { s.shortcuts_open = true }
+        "permission" => { s.status = .PermissionDenied }
+        "tools" => { s.popover = .Tools }
+        _ => return .None
+    }
+    .Some(s)
+}
+
+/// Draws `shot` and returns the exit status.
+pub fn render(shot: glance.cli.Shot) -> u8 needs { ui.WindowHost, glance.camera.CameraHost, std.sys.Fs, std.sys.Stdio } {
+    let .Some(s) = state_of(shot.scene) else {
+        std.sys.Stdio.eprintln("Glance: no scene named ${shot.scene}; there are ${std.text.join(NAMES.to_vec(), ", ")}")
+        return 2
+    }
+    let (width, height) = (shot.width.to_f32(), shot.height.to_f32())
+    let sh = ui.Window.open(width, height, "Glance", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("Glance: this Mac could not open a surface to draw on")
+        return 2
+    }
+    defer sh.close()
+
+    defer glance.camera.CameraHost.close()
+    try { add_pictures(mut s, mut sh)? } catch {
+        e => { std.sys.Stdio.eprintln("Glance: ${e.message()}"); return 1 }
+    }
+    if s.status.is_live() && s.feed_w == 0 {
+        std.sys.Stdio.eprintln("Glance: the demo picture could not be uploaded")
+        return 1
+    }
+    defer { if s.thumb is .Some(t) { sh.release_image(ui.ImageId { raw: t.image }) } }
+
+    let w = ui.Scene.new<glance.Msg>(width, height)
+    w.prefer(.Instant)
+    for _ in 0..shot.frames {
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, glance.view.draw)
+        let _ = sh.present_offscreen(mut w, kind, false)
+    }
+    if !sh.screenshot(shot.path) || !(std.sys.Fs.exists(shot.path) ?? false) {
+        std.sys.Stdio.eprintln("Glance: could not write ${shot.path}")
+        return 1
+    }
+    0
+}
+
+fn add_pictures(mut s: glance.AppState, mut sh: ui.Window) needs { ui.WindowHost, glance.camera.CameraHost } fails { glance.camera.CameraError } {
+    if !s.status.is_live() { return }
+    glance.camera.CameraHost.open(true)?
+    glance.camera.CameraHost.start()?
+    glance.camera.CameraHost.set_mirrored(s.mirrored)
+    glance.camera.CameraHost.render_demo_frame(glance.live.DEMO_W, glance.live.DEMO_H, NOW_NS)?
+    // Loaded into a state of its own, because it moves that state's clock.
+    let l = glance.live.Live.new(glance.AppState.new(NOW_NS), true)
+    glance.live.pull_frame(mut l, mut sh)
+    s.feed_w = l.s.feed_w
+    s.feed_h = l.s.feed_h
+    s.devices = glance.camera.CameraHost.list_devices()
+    s.active_device = glance.camera.CameraHost.active_device_index()
+    if s.last_photo.is_some() { s.thumb = glance.live.upload_thumb(.None, mut sh) }
+}

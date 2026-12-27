@@ -169,10 +169,10 @@ void glance_cam_free_bytes(uint64_t token);
 // A scaled copy of the most recent capture_png picture as tight, top-down, opaque RGBA8 for
 // ui.Window.upload_image. The longer side is at most max_edge (clamped to THUMB_EDGE_MIN..MAX), the
 // aspect is kept and it never scales up. max_edge * max_edge * 4 bytes is always enough.
-// ERR_NO_FRAME before the first capture.
+// Before the first capture it scales the current picture; ERR_NO_FRAME when there is none either.
 int32_t glance_cam_copy_thumb_rgba(uint64_t cam, uint32_t max_edge, uint8_t *dst, size_t dst_len,
                                    uint32_t *out_w, uint32_t *out_h);
-// Local wall-clock time as "yyyy-MM-dd HH.mm.ss", safe in a file name. (std.time is UTC only.)
+// Local wall-clock time as "YYYY-MM-DD-HHMMSS", safe in a file name. (std.time is UTC only.)
 size_t glance_cam_local_timestamp(uint8_t *out, size_t out_len);
 
 // ---- Sound ----

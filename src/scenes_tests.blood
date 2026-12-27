@@ -1,0 +1,14 @@
+namespace glance.scenes
+
+test "every scene has a state, and only those" {
+    for name in NAMES { assert state_of(name).is_some() }
+    assert state_of("nothing").is_none()
+}
+
+test "scenes hold still: nothing in them has run out" {
+    for name in NAMES {
+        let .Some(s) = state_of(name) else { assert false; return }
+        assert s.hud_visible()
+        if s.countdown is .Some(cd) { assert cd.seconds_left(s.now_ns) == 2 }
+    }
+}

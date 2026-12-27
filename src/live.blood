@@ -1,0 +1,336 @@
+/// The running app: turns input, camera events and time into messages for `glance.reducer`, and
+/// performs the work it asks for. Everything runs on the main thread.
+namespace glance.live
+
+pub const DEMO_W: u32 = 1280
+pub const DEMO_H: u32 = 720
+/// About 30 frames a second; drawing one takes most of that.
+const DEMO_FRAME_NS: u64 = 33_000_000
+
+/// The longest sleep. Input and the camera's descriptor end it early.
+const IDLE_MS: u64 = 500
+const FRAME_MS: u64 = 16
+
+pub struct Live {
+    pub s: glance.AppState
+    demo: bool
+    /// The last picture copied from the camera, kept to reuse its memory.
+    pixels: Vec<u8> = []
+    /// The camera's `frame_generation` in `glance.FEED_SLOT`.
+    shown: u64 = 0
+    demo_due_ns: u64 = 0
+    /// The state changed since the last frame.
+    dirty: bool = true
+    /// The last frame presented left something moving.
+    was_active: bool = false
+    quit: bool = false
+}
+
+pub fn Live.new(move s: glance.AppState, demo: bool) -> Live { Live { s, demo } }
+
+/// Opens the window and runs until it closes. Returns the exit status.
+pub fn run(demo: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
+    let mode = ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: glance.WINDOW_MIN_W, min_h_pt: glance.WINDOW_MIN_H }
+    let sh = ui.Window.open(glance.WINDOW_W, glance.WINDOW_H, "Glance", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let w = ui.Scene.new<glance.Msg>(glance.WINDOW_W, glance.WINDOW_H)
+    let l = Live.new(glance.AppState.new(ui.WindowHost.now_ns()), demo)
+
+    defer glance.camera.CameraHost.close()
+    try {
+        glance.camera.CameraHost.open(demo)?
+        begin_camera(mut l)
+    } catch { e => send(mut l, .CameraStatusChanged { status: e.status() }) }
+
+    // Closed before the camera, which owns the descriptor.
+    let wake: Option<ui.FdWake> = if glance.camera.CameraHost.wake_fd() is .Some(fd) { sh.watch_fd(fd, 0) } else { .None }
+    defer { if move wake is .Some(watch) { watch.close() } }
+
+    let quiet = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let ev = Vec.filled<ui.engine.HostEvent>(32, quiet)
+    paint(mut l, mut w, mut sh)
+    while !l.quit {
+        for i in 0..ev.len() { ev[i] = quiet }
+        let nap = l.nap_ms(w.wants_frame(), ui.WindowHost.now_ns())
+        let open = sh.poll_inputs_with(nap, mut ev.view_of_mut(), mut w, mut l, ui.OutlineText {}, { l, mut v => glance.view.draw(l.s, mut v) }) { mut l, move msg, move cmds =>
+            send(mut l, move msg)
+            move cmds
+        }
+        if !open { break }
+
+        l.advance(ui.WindowHost.now_ns(), touched(ev))
+        hear_camera(mut l, mut sh)
+        if wake is .Some(watch) { let _ = watch.rearm() }
+        if demo { next_demo_frame(mut l, mut sh) }
+        perform_all(mut l, mut w, mut sh)
+        paint(mut l, mut w, mut sh)
+    }
+    if l.s.thumb is .Some(t) { sh.release_image(ui.ImageId { raw: t.image }) }
+    0
+}
+
+/// Draws and presents a frame if anything changed.
+fn paint(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    if l.dirty { w.invalidate() }
+    l.dirty = false
+    let kind = w.step_host_with(l, mut sh) { l, mut v => glance.view.draw(l.s, mut v) }
+    let active = w.wants_frame()
+    // One idle frame after the last moving one lets the host stop its display link.
+    if !(kind is .Idle) || sh.has_pending_submit() || l.was_active != active {
+        let _ = sh.present(mut w, kind, active)
+        l.was_active = active
+    }
+}
+
+/// Whether the person did anything that should bring the HUD back.
+fn touched(ev: Vec<ui.engine.HostEvent>) -> bool {
+    for e in ev {
+        if e.kind == ui.engine.EV_MOVE || e.kind == ui.engine.EV_DOWN || e.kind == ui.engine.EV_SCROLL || e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT {
+            return true
+        }
+    }
+    false
+}
+
+// ---- Time ----
+
+/// What the clock alone can change on screen, besides animations.
+fn passing(s: glance.AppState) -> (bool, bool, bool) { (s.hud_visible(), s.toast.is_some(), s.is_animating()) }
+
+fn Live.advance(mut l: Live, now_ns: u64, touched: bool) {
+    let before = passing(l.s)
+    glance.reducer.update(mut l.s, .Tick { now_ns })
+    if touched { glance.reducer.update(mut l.s, .Activity) }
+    if l.s.is_animating() || passing(l.s) != before { l.dirty = true }
+}
+
+/// How long the next poll may sleep: a frame while something moves, otherwise until the clock next
+/// changes something.
+fn Live.nap_ms(l: Live, moving: bool, now_ns: u64) -> u64 {
+    if moving || l.s.is_animating() { return FRAME_MS }
+    let nap = IDLE_MS
+    if l.demo && !l.s.frozen { nap = sooner(nap, l.demo_due_ns, now_ns) }
+    if l.s.hud_visible() && !l.s.holds_hud() { nap = sooner(nap, l.s.last_activity_ns + glance.HUD_IDLE_NS, now_ns) }
+    if l.s.toast is .Some(t) { nap = sooner(nap, t.started_ns + t.duration_ns, now_ns) }
+    nap
+}
+
+fn sooner(nap: u64, due_ns: u64, now_ns: u64) -> u64 {
+    std.num.min<u64>(nap, (due_ns.saturating_sub(now_ns) + glance.NS_PER_MS - 1) / glance.NS_PER_MS)
+}
+
+/// Updates the state at the present time: the last `.Tick` can be a whole sleep old.
+fn send(mut l: Live, move msg: glance.Msg) needs { ui.WindowHost } {
+    glance.reducer.update(mut l.s, .Tick { now_ns: ui.WindowHost.now_ns() })
+    glance.reducer.update(mut l.s, move msg)
+    l.dirty = true
+}
+
+fn say(mut l: Live, message: str, kind: glance.ToastKind) needs { ui.WindowHost } {
+    send(mut l, .ShowToast { message: message.clone(), kind })
+}
+
+// ---- Camera ----
+
+/// Starts the camera, first asking for permission if nobody has answered yet.
+fn begin_camera(mut l: Live) needs { glance.camera.CameraHost, ui.WindowHost } {
+    let _ = glance.camera.CameraHost.refresh_devices()
+    report_devices(mut l)
+    let status: glance.CameraStatus = match glance.camera.CameraHost.permission_status() {
+        .Denied => .PermissionDenied
+        .Restricted => .PermissionRestricted
+        // The answer arrives as `CameraEvents.permission`.
+        .NotDetermined => try { glance.camera.CameraHost.request_permission()?; .Starting } catch { e => e.status() }
+        .Authorized => try { glance.camera.CameraHost.start()?; glance.camera.CameraHost.status_snapshot() } catch { e => e.status() }
+    }
+    send(mut l, .CameraStatusChanged { status })
+}
+
+fn report_devices(mut l: Live) needs { glance.camera.CameraHost, ui.WindowHost } {
+    send(mut l, .DevicesChanged {
+        devices: glance.camera.CameraHost.list_devices()
+        active: glance.camera.CameraHost.active_device_index()
+    })
+}
+
+/// Takes in whatever the camera reported since the last turn.
+fn hear_camera(mut l: Live, mut sh: ui.Window) needs { glance.camera.CameraHost, ui.WindowHost } {
+    let heard = glance.camera.CameraHost.drain_wake()
+    if !heard.any() { return }
+    if heard.devices { report_devices(mut l) }
+    if heard.permission {
+        begin_camera(mut l)
+    } else if heard.session {
+        send(mut l, .CameraStatusChanged { status: glance.camera.CameraHost.status_snapshot() })
+    }
+    if heard.frame { pull_frame(mut l, mut sh) }
+}
+
+/// Uploads the camera's picture unless it is already on screen.
+pub fn pull_frame(mut l: Live, mut sh: ui.Window) needs { glance.camera.CameraHost, ui.WindowHost } {
+    if glance.camera.CameraHost.frame_generation() == l.shown { return }
+    // Without a picture yet there is nothing to show; the camera's status says why.
+    let .Ok(info) = try glance.camera.CameraHost.copy_frame_bgra(mut l.pixels) else { return }
+    let slot = ui.ExternalSlot { raw: glance.FEED_SLOT }
+    if !sh.upload_external(slot, l.pixels.view_of(), info.width.to_u64(), info.height.to_u64(), .Bgra8) { return }
+    l.shown = info.generation
+    send(mut l, .FeedUploaded { width: info.width, height: info.height })
+}
+
+fn next_demo_frame(mut l: Live, mut sh: ui.Window) needs { glance.camera.CameraHost, ui.WindowHost } {
+    let now = ui.WindowHost.now_ns()
+    if l.s.frozen || now < l.demo_due_ns { return }
+    l.demo_due_ns = now + DEMO_FRAME_NS
+    try { glance.camera.CameraHost.render_demo_frame(DEMO_W, DEMO_H, now)? } catch {
+        e => { send(mut l, .CameraStatusChanged { status: e.status() }); return }
+    }
+    pull_frame(mut l, mut sh)
+}
+
+fn select_camera(mut l: Live, index: u32) needs { glance.camera.CameraHost, ui.WindowHost } {
+    try { glance.camera.CameraHost.select_device(index)? } catch {
+        e => {
+            say(mut l, e.message(), .Failure)
+            // Shows the camera still in use again.
+            report_devices(mut l)
+            return
+        }
+    }
+    // After an error the camera is off, and choosing one means "use this".
+    if !glance.camera.CameraHost.is_running() { begin_camera(mut l) }
+}
+
+// ---- Side effects ----
+
+/// Performs the reducer's work in order, including what that work leads to.
+fn perform_all(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
+    while true {
+        let work = glance.reducer.take_effects(mut l.s)
+        if work.is_empty() { return }
+        for effect in move work {
+            // The flash is on screen while the photo is encoded.
+            if effect is .CapturePhoto { paint(mut l, mut w, mut sh) }
+            perform(mut l, mut sh, effect)
+        }
+    }
+}
+
+fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
+    match effect {
+        .SetMirrored { on } => {
+            glance.camera.CameraHost.set_mirrored(on)
+            pull_frame(mut l, mut sh)
+        }
+        .SetFrozen { on } => {
+            try { glance.camera.CameraHost.set_frozen(on)? } catch {
+                e => {
+                    if on { send(mut l, .ToggleFreeze) }
+                    say(mut l, e.message(), .Failure)
+                }
+            }
+        }
+        .SetZoom { zoom } => {
+            let _ = glance.camera.CameraHost.set_zoom(zoom)
+            pull_frame(mut l, mut sh)
+        }
+        .SetPinned { on } => { let _ = sh.set_window_level(if on { .Floating } else { .Normal }) }
+        .SetHiddenFromShare { on } => {
+            // Never claim to be hidden when the window is not.
+            if !sh.set_screen_share_private(on) && on {
+                send(mut l, .ToggleHideFromShare)
+                say(mut l, "This Mac can't hide the window", .Failure)
+            }
+        }
+        .SelectCamera { index } => select_camera(mut l, index)
+        .RefreshCameras => {
+            let _ = glance.camera.CameraHost.refresh_devices()
+            report_devices(mut l)
+        }
+        .RetryCamera => begin_camera(mut l)
+        .OpenPrivacySettings => {
+            if !glance.camera.CameraHost.open_privacy_settings() {
+                say(mut l, "Open System Settings › Privacy › Camera", .Failure)
+            }
+        }
+        .CapturePhoto => take_photo(mut l, mut sh)
+        .PlayShutter => glance.camera.CameraHost.play_shutter_sound()
+        .PlayTick => glance.camera.CameraHost.play_tick_sound()
+        .Haptic { kind } => { let _ = sh.haptic(kind) }
+        .CopyPhoto { path } => {
+            let copied: Option<()> = try { glance.storage.copy_photo_to_clipboard(path)? }
+            if copied.is_some() { say(mut l, "Copied to clipboard", .Success) } else { say(mut l, "The photo could not be copied", .Failure) }
+        }
+        .RevealPhoto { path } => {
+            let shown: Option<()> = try { glance.storage.reveal_photo(path)? }
+            if shown.is_none() { say(mut l, "The photo could not be shown in Finder", .Failure) }
+        }
+        .SavePhotoAs { path, file_name } => save_as(mut l, path, file_name)
+        .DeletePhoto { path } => delete(mut l, mut sh, path)
+        .Quit => { l.quit = true }
+    }
+}
+
+// ---- Photos ----
+
+fn take_photo(mut l: Live, mut sh: ui.Window) needs { ui.WindowHost, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
+    let shot = try { glance.camera.CameraHost.capture_png()? } catch {
+        e => { send(mut l, .PhotoFailed { message: e.message() }); return }
+    }
+    let .Some(dir) = glance.storage.resolve_photos_dir() else {
+        send(mut l, .PhotoFailed { message: "There is no folder to save photos in" })
+        return
+    }
+    let when = glance.camera.CameraHost.local_timestamp()
+    let photo = try { glance.storage.save_photo_png(dir, when, shot.png, shot.width, shot.height)? } catch {
+        e => { send(mut l, .PhotoFailed { message: write_problem(e.kind) }); return }
+    }
+    let thumb = upload_thumb(l.s.thumb, mut sh)
+    send(mut l, .PhotoSaved { photo, thumb })
+}
+
+/// Puts the last photo's thumbnail in the texture of `old`, or a new one. When that fails it frees
+/// `old` and gives `.None`, so there is never more than one.
+pub fn upload_thumb(old: Option<glance.Thumb>, mut sh: ui.Window) -> Option<glance.Thumb> needs { ui.WindowHost, glance.camera.CameraHost } {
+    let texture = if old is .Some(t) { ui.ImageId { raw: t.image } } else { ui.ImageId.none() }
+    let copied = try glance.camera.CameraHost.copy_thumb_rgba(glance.PREVIEW_EDGE_PX)
+    if copied is .Ok(px) {
+        let id = sh.replace_image(texture, px.rgba, px.width.to_u64(), px.height.to_u64())
+        if !id.is_none() { return .Some(glance.Thumb { image: id.raw, width: px.width, height: px.height }) }
+    }
+    sh.release_image(texture)
+    .None
+}
+
+fn save_as(mut l: Live, path: str, file_name: str) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env } {
+    let dir = glance.storage.resolve_photos_dir() ?? "/"
+    try {
+        if glance.storage.save_photo_as(path, file_name, dir)? is .Some(_) { say(mut l, "Saved copy", .Success) }
+    } catch {
+        std.sys.IoError { kind, .. } => say(mut l, write_problem(kind), .Failure)
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => say(mut l, "The save window could not be opened", .Failure)
+    }
+}
+
+/// Why a photo could not be written, short enough for a toast.
+fn write_problem(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied | .NotPermitted => "Glance may not write to that folder"
+        .Other { code } => if code == std.os.ENOSPC { "The disk is full" } else { "The photo could not be saved" }
+        _ => "The photo could not be saved"
+    }
+}
+
+fn delete(mut l: Live, mut sh: ui.Window, path: str) needs { ui.WindowHost, std.sys.Fs } {
+    try { glance.storage.delete_photo(path)? } catch {
+        e => {
+            // Someone already deleted it in Finder, which is what was asked for.
+            if !(e.kind is .NotFound) {
+                say(mut l, "The photo could not be deleted", .Failure)
+                return
+            }
+        }
+    }
+    if l.s.thumb is .Some(t) { sh.release_image(ui.ImageId { raw: t.image }) }
+    send(mut l, .PhotoDeleted)
+}

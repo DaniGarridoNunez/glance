@@ -1,0 +1,124 @@
+/// Glance's look: colours, metrics and the few surfaces the view is built from.
+///
+/// Everything here returns a plain `ui.Style`. `glance.view` interns it with `v.style(...)` inside
+/// `draw`; a `ui.StyleId` never outlives its frame.
+namespace glance.theme
+
+// ---- Colour ----
+
+pub const INK_RGB: u32 = 0x111317
+pub const WHITE_RGB: u32 = 0xFFFFFF
+pub const PANEL_RGB: u32 = 0x121418
+/// True View.
+pub const AMBER_RGB: u32 = 0xFFD08A
+/// Frozen.
+pub const ICE_RGB: u32 = 0xB9DDFF
+/// Stop and delete.
+pub const CRIMSON_RGB: u32 = 0xFF453A
+pub const CRIMSON_TEXT_RGB: u32 = 0xFF8A82
+pub const GREEN_RGB: u32 = 0x5EDC8A
+
+/// Frosted glass. Frost needs a fill below 0.996. Fills blend as light, so anything thinner turns
+/// pale over a bright window or the ring light and white text on it fades.
+pub const GLASS_ALPHA: f32 = 0.80
+/// Cards that hold sentences are a little denser, so text stays readable over any picture.
+pub const CARD_ALPHA: f32 = 0.86
+/// Small unfrosted pills.
+pub const PILL_ALPHA: f32 = 0.82
+
+pub fn white(alpha: f32) -> ui.Color { ui.Color.from_rgb(WHITE_RGB, alpha) }
+pub fn ink() -> ui.Color { ui.Color.from_rgb(INK_RGB, 1.0) }
+pub fn backdrop() -> ui.Color { ui.Color.from_rgb(glance.BACKDROP_RGB, 1.0) }
+pub fn amber() -> ui.Color { ui.Color.from_rgb(AMBER_RGB, 1.0) }
+pub fn ice() -> ui.Color { ui.Color.from_rgb(ICE_RGB, 1.0) }
+pub fn crimson() -> ui.Color { ui.Color.from_rgb(CRIMSON_RGB, 1.0) }
+
+pub fn text() -> ui.Color { white(0.95) }
+pub fn text_muted() -> ui.Color { white(0.66) }
+pub fn hairline() -> ui.Color { white(0.10) }
+pub fn guide_line() -> ui.Color { white(0.28) }
+/// Under each guide line, so it shows on a white wall too.
+pub fn guide_shade() -> ui.Color { ui.Color.from_rgb(0x000000, 0.16) }
+
+// ---- Metrics ----
+
+pub const TOOL: f32 = 36.0
+pub const THUMB: f32 = 44.0
+pub const SHUTTER: f32 = 58.0
+pub const SHUTTER_CORE: f32 = 46.0
+pub const SHUTTER_STOP: f32 = 22.0
+pub const CHIP_H: f32 = 28.0
+pub const PILL_H: f32 = 28.0
+pub const DISC: f32 = 120.0
+
+// ---- Type ----
+
+pub fn font(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+pub fn font_medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+pub fn font_strong(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+/// Equal-width digits, for anything that counts.
+pub fn font_digits(pt: f32, face: u8) -> ui.Font { ui.Font { tabular_digits: true, ..ui.Font.sized(pt, face) } }
+
+pub fn label(font: ui.Font, color: ui.Color) -> ui.Style { ui.Style { font, color: .Some(color) } }
+
+// ---- Surfaces ----
+
+/// One frosted surface. Count these: `glance.MAX_FROSTED_NODES` is the most a frame may hold.
+pub fn glass(radius: f32, alpha: f32) -> ui.Style {
+    ui.Style {
+        overlay: true
+        frost: 1.0
+        glass: .Surface
+        bg: .Some(ui.Color.from_rgb(PANEL_RGB, alpha))
+        radius
+        squircle: true
+        border_w: 1.0
+        border: .Some(hairline())
+        shadow_blur: 28.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.32
+    }
+}
+
+/// The dock and the camera capsule.
+pub fn capsule(height: f32) -> ui.Style { ui.Style { glass: .Pill, ..glass(height * 0.5, GLASS_ALPHA) } }
+
+pub fn card() -> ui.Style { glass(20.0, CARD_ALPHA) }
+
+/// A layer that fills the window above the picture and lets every click through its empty space.
+pub fn pass_through() -> ui.Style { ui.Style { overlay: true, blocks_input: false } }
+
+/// A small dark pill. Not frosted, so any number may show.
+pub fn pill(height: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.from_rgb(PANEL_RGB, PILL_ALPHA))
+        radius: height * 0.5
+        border_w: 1.0
+        border: .Some(hairline())
+    }
+}
+
+/// How a control is lit.
+@derive(Copy, Eq)
+pub enum Tone { Quiet, Raised, On, Amber, Ice, Danger, Primary }
+
+pub fn Tone.ink(t: Tone) -> ui.Color {
+    match t {
+        .Quiet | .Raised => text()
+        .Danger => ui.Color.from_rgb(CRIMSON_TEXT_RGB, 1.0)
+        .On | .Amber | .Ice | .Primary => ink()
+    }
+}
+
+/// A control's fill in `tone`. `Quiet` shows only under the pointer.
+pub fn control(tone: Tone, radius: f32) -> ui.Style {
+    let (bg, hover, pressed) = match tone {
+        .Quiet => (ui.Color.clear(), white(0.10), white(0.18))
+        .Raised => (white(0.05), white(0.10), white(0.17))
+        .Danger => (ui.Color.from_rgb(CRIMSON_RGB, 0.14), ui.Color.from_rgb(CRIMSON_RGB, 0.24), ui.Color.from_rgb(CRIMSON_RGB, 0.34))
+        .On | .Primary => (white(0.92), white(1.0), white(0.80))
+        .Amber => (ui.Color.from_rgb(AMBER_RGB, 0.94), amber(), ui.Color.from_rgb(AMBER_RGB, 0.80))
+        .Ice => (ui.Color.from_rgb(ICE_RGB, 0.94), ice(), ui.Color.from_rgb(ICE_RGB, 0.80))
+    }
+    ui.Style { bg: .Some(bg), hover_bg: .Some(hover), pressed_bg: .Some(pressed), radius }
+}

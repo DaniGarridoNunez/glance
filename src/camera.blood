@@ -1,0 +1,670 @@
+/// The camera as the rest of Glance uses it: typed errors, owned pictures and no buffer sizing.
+/// `CameraHost.Live` drives `CameraSys`; `CameraHost.Fake` is a camera without a Mac, for tests.
+///
+/// There is one camera at a time, so no call takes a handle. The usual order is `open`, watch
+/// `wake_fd`, `request_permission`, `start`, then `drain_wake` whenever the descriptor wakes.
+namespace glance.camera
+
+// ---- Types ----
+
+@derive(Eq, Show)
+pub enum CameraError {
+    /// `open` was not called or failed, or an argument is out of range.
+    Invalid
+    /// No frame has arrived yet. Not worth telling anyone about.
+    NoFrame
+    NotAllowed
+    NoDevice
+    /// Glance runs outside its app bundle, where macOS does not let it ask for the camera.
+    NoUsageText
+    System { message: str }
+}
+
+/// The status to show when `start` or `request_permission` failed with `e`.
+pub fn CameraError.status(e: CameraError) -> glance.CameraStatus {
+    match e {
+        .NotAllowed => .PermissionDenied
+        .NoDevice => .NoCamera
+        _ => .Error { message: e.message() }
+    }
+}
+
+/// One sentence for a toast.
+pub fn CameraError.message(e: CameraError) -> str {
+    match e {
+        .Invalid => "The camera is not open."
+        .NoFrame => "There is no picture yet."
+        .NotAllowed => "Glance may not use the camera."
+        .NoDevice => "No camera is connected."
+        .NoUsageText => "Open Glance as an app to use the camera."
+        .System { message } => message.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Permission { NotDetermined, Restricted, Denied, Authorized }
+
+/// What happened since the last `drain_wake`.
+@derive(Copy, Eq, Show)
+pub struct CameraEvents {
+    /// There is a different picture to copy.
+    pub frame: bool = false
+    /// `permission_status` may have changed.
+    pub permission: bool = false
+    /// The list of cameras or the active one changed.
+    pub devices: bool = false
+    /// `status_snapshot` may have changed.
+    pub session: bool = false
+}
+
+pub fn CameraEvents.from_bits(bits: u32) -> CameraEvents {
+    CameraEvents {
+        frame: bits & EVENT_FRAME != 0
+        permission: bits & EVENT_PERMISSION != 0
+        devices: bits & EVENT_DEVICES != 0
+        session: bits & EVENT_SESSION != 0
+    }
+}
+
+pub fn CameraEvents.any(e: CameraEvents) -> bool { e.frame || e.permission || e.devices || e.session }
+
+@derive(Copy, Eq, Show)
+pub struct FrameInfo {
+    pub width: u32
+    pub height: u32
+    pub generation: u64
+}
+
+/// An encoded photo.
+pub struct Photo {
+    pub png: Vec<u8>
+    pub width: u32
+    pub height: u32
+}
+
+/// Tight, opaque RGBA8 rows for `ui.Window.upload_image`.
+pub struct ThumbPixels {
+    pub rgba: Vec<u8>
+    pub width: u32
+    pub height: u32
+}
+
+// ---- Service ----
+
+pub service CameraHost {
+    /// Opens the camera bridge without touching any hardware; `demo` replaces it with synthetic
+    /// frames. Closes the one that was open.
+    fn open(demo: bool) fails { CameraError }
+    /// Stops capture and frees everything. Safe when already closed, and done for you at the end of
+    /// `provide`. Unwatch `wake_fd` first.
+    fn close()
+
+    /// Starts the selected camera, or the default one. Never prompts.
+    fn start() fails { CameraError }
+    /// Turns the camera light off. The last picture stays.
+    fn stop()
+    fn is_running() -> bool
+    fn status_snapshot() -> glance.CameraStatus
+
+    /// The descriptor to give `ui.Window.watch_fd`. The bridge owns it. `.None` when closed.
+    fn wake_fd() -> Option<i32>
+    /// Call it on every wake, or the descriptor stays readable.
+    fn drain_wake() -> CameraEvents
+
+    fn permission_status() -> Permission
+    /// Shows the system's question if it was never answered, and reports through
+    /// `CameraEvents.permission`. Otherwise does nothing.
+    fn request_permission() fails { CameraError }
+    fn open_privacy_settings() -> bool
+
+    /// The cached list. Its indices hold until `refresh_devices` or `CameraEvents.devices`.
+    fn list_devices() -> Vec<glance.CameraDevice>
+    fn active_device_index() -> Option<u32>
+    /// Switches without a restart if running. Unfreezes.
+    fn select_device(index: u32) fails { CameraError }
+    /// Looks for cameras again and returns how many there are.
+    fn refresh_devices() -> u32
+
+    fn set_mirrored(on: bool)
+    /// Returns the zoom in effect, within `glance.ZOOM_MIN..=glance.ZOOM_MAX`.
+    fn set_zoom(zoom: f32) -> f32
+    /// Fails with `.NoFrame` when there is nothing to freeze.
+    fn set_frozen(on: bool) fails { CameraError }
+
+    /// 0 until the first frame, then moves whenever `copy_frame_bgra` would give another picture.
+    fn frame_generation() -> u64
+    /// The size `copy_frame_bgra` would give now, or 0 x 0 before the first frame.
+    fn frame_dims() -> (u32, u32)
+    /// Replaces `pixels` with the picture as tight BGRA8 rows, for `ui.Window.upload_external` with
+    /// `.Bgra8`. Reuse one buffer: it only allocates when the picture grows.
+    fn copy_frame_bgra(mut pixels: Vec<u8>) -> FrameInfo fails { CameraError }
+
+    /// Encodes exactly what `copy_frame_bgra` gives.
+    fn capture_png() -> Photo fails { CameraError }
+    /// The last captured photo, scaled down to fit `max_edge`; the current picture before the first.
+    fn copy_thumb_rgba(max_edge: u32) -> ThumbPixels fails { CameraError }
+    /// Local time as `YYYY-MM-DD-HHMMSS`.
+    fn local_timestamp() -> str
+
+    /// Both return at once and are silent in demo mode. Muting is the caller's job.
+    fn play_shutter_sound()
+    fn play_tick_sound()
+
+    /// Changing it stops capture and drops the picture.
+    fn set_demo_mode(on: bool)
+    /// Draws a synthetic frame that depends only on its arguments. Demo mode only; sides are even
+    /// and within 16..=4096. Changes nothing while frozen.
+    fn render_demo_frame(width: u32, height: u32, t_ns: u64) fails { CameraError }
+}
+
+/// The status for a `SESSION_*` value. A camera that was never started waits, unless it may not run.
+priv fn status_of(session: u32, allowed: Permission, message: str) -> glance.CameraStatus {
+    if session == SESSION_RUNNING { return .Live }
+    if session == SESSION_NO_CAMERA { return .NoCamera }
+    if session == SESSION_DISCONNECTED { return .Disconnected }
+    if session == SESSION_ERROR {
+        return .Error { message: if message.is_empty() { "The camera stopped working." } else { message.clone() } }
+    }
+    match allowed {
+        .Denied => .PermissionDenied
+        .Restricted => .PermissionRestricted
+        .NotDetermined | .Authorized => .Starting
+    }
+}
+
+// ---- Live ----
+
+/// The camera on this Mac.
+pub layer CameraHost.Live: CameraHost needs { CameraSys } {
+    // 0 when closed, which the bridge refuses like any unknown handle.
+    let cam: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    defer close_cam(cam)
+
+    fn open(demo: bool) fails { CameraError } {
+        close_cam(cam)
+        let fresh = CameraSys.create()
+        if fresh == 0 { fail CameraError.System { message: "The camera could not be opened." } }
+        if demo { CameraSys.set_demo_mode(fresh, true) }
+        cam.with { c => c.store(fresh, .SeqCst) }
+    }
+    fn close() { close_cam(cam) }
+
+    fn start() fails { CameraError } {
+        let c = handle(cam)
+        check(c, CameraSys.start(c))?
+    }
+    fn stop() { CameraSys.stop(handle(cam)) }
+    fn is_running() -> bool { CameraSys.is_running(handle(cam)) }
+    fn status_snapshot() -> glance.CameraStatus {
+        let c = handle(cam)
+        if c == 0 { return CameraError.Invalid.status() }
+        status_of(CameraSys.session_state(c), permission_of(c), last_error(c))
+    }
+
+    fn wake_fd() -> Option<i32> {
+        let fd = CameraSys.wake_fd(handle(cam))
+        if fd < 0 { .None } else { .Some(fd) }
+    }
+    fn drain_wake() -> CameraEvents { CameraEvents.from_bits(CameraSys.drain_wake(handle(cam))) }
+
+    fn permission_status() -> Permission { permission_of(handle(cam)) }
+    fn request_permission() fails { CameraError } {
+        let c = handle(cam)
+        check(c, CameraSys.request_permission(c))?
+    }
+    fn open_privacy_settings() -> bool { CameraSys.open_privacy_settings() }
+
+    fn list_devices() -> Vec<glance.CameraDevice> {
+        let c = handle(cam)
+        let devices: Vec<glance.CameraDevice> = []
+        for i in 0..CameraSys.device_count(c) {
+            devices.push(glance.CameraDevice { id: device_id(c, i), name: device_name(c, i) })
+        }
+        devices
+    }
+    fn active_device_index() -> Option<u32> {
+        let at = CameraSys.active_device_index(handle(cam))
+        if at < 0 { .None } else { .Some(at.to_u32()) }
+    }
+    fn select_device(index: u32) fails { CameraError } {
+        let c = handle(cam)
+        check(c, CameraSys.select_device(c, index))?
+    }
+    fn refresh_devices() -> u32 { CameraSys.refresh_devices(handle(cam)) }
+
+    fn set_mirrored(on: bool) { CameraSys.set_mirrored(handle(cam), on) }
+    fn set_zoom(zoom: f32) -> f32 {
+        let c = handle(cam)
+        if c == 0 { glance.clamp_zoom(zoom) } else { CameraSys.set_zoom(c, zoom) }
+    }
+    fn set_frozen(on: bool) fails { CameraError } {
+        let c = handle(cam)
+        check(c, CameraSys.set_frozen(c, on))?
+    }
+
+    fn frame_generation() -> u64 { CameraSys.frame_generation(handle(cam)) }
+    fn frame_dims() -> (u32, u32) {
+        let (w, h): (u32, u32) = (0, 0)
+        let _ = CameraSys.frame_dims(handle(cam), mut w, mut h)
+        (w, h)
+    }
+    fn copy_frame_bgra(mut pixels: Vec<u8>) -> FrameInfo fails { CameraError } {
+        let c = handle(cam)
+        let (w, h, generation): (u32, u32, u64) = (0, 0, 0)
+        let code = CameraSys.copy_frame_bgra(c, mut pixels.view_of_mut(), 0, mut w, mut h, mut generation)
+        // Twice, because a camera switch can change the size again in between.
+        for _ in 0..2 {
+            if code != ERR_BUFFER_TOO_SMALL { break }
+            pixels.resize_u8(rgba_len(w, h), 0)
+            code = CameraSys.copy_frame_bgra(c, mut pixels.view_of_mut(), 0, mut w, mut h, mut generation)
+        }
+        check(c, code)?
+        pixels.truncate(rgba_len(w, h))
+        FrameInfo { width: w, height: h, generation }
+    }
+
+    fn capture_png() -> Photo fails { CameraError } {
+        let c = handle(cam)
+        let (token, len, w, h): (u64, u64, u32, u32) = (0, 0, 0, 0)
+        let code = CameraSys.capture_png(c, mut token, mut len, mut w, mut h)
+        defer CameraSys.free_bytes(token)
+        check(c, code)?
+        let png = Vec.filled<u8>(len, 0)
+        if CameraSys.copy_bytes(token, mut png.view_of_mut()) != len {
+            fail CameraError.System { message: "The photo could not be read." }
+        }
+        Photo { png, width: w, height: h }
+    }
+    fn copy_thumb_rgba(max_edge: u32) -> ThumbPixels fails { CameraError } {
+        let c = handle(cam)
+        let rgba: Vec<u8> = []
+        let (w, h): (u32, u32) = (0, 0)
+        let code = CameraSys.copy_thumb_rgba(c, max_edge, mut rgba.view_of_mut(), mut w, mut h)
+        for _ in 0..2 {
+            if code != ERR_BUFFER_TOO_SMALL { break }
+            rgba.resize_u8(rgba_len(w, h), 0)
+            code = CameraSys.copy_thumb_rgba(c, max_edge, mut rgba.view_of_mut(), mut w, mut h)
+        }
+        check(c, code)?
+        rgba.truncate(rgba_len(w, h))
+        ThumbPixels { rgba, width: w, height: h }
+    }
+    fn local_timestamp() -> str {
+        let out = Vec.filled<u8>(32, 0)
+        let len = CameraSys.local_timestamp(mut out.view_of_mut())
+        text_of(out, len)
+    }
+
+    fn play_shutter_sound() { CameraSys.play_shutter_sound(handle(cam)) }
+    fn play_tick_sound() { CameraSys.play_tick_sound(handle(cam)) }
+
+    fn set_demo_mode(on: bool) { CameraSys.set_demo_mode(handle(cam), on) }
+    fn render_demo_frame(width: u32, height: u32, t_ns: u64) fails { CameraError } {
+        let c = handle(cam)
+        check(c, CameraSys.render_demo_frame(c, width, height, t_ns))?
+    }
+}
+
+priv fn handle(cam: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { cam.with { c => c.load(.SeqCst) } }
+
+priv fn close_cam(cam: std.sync.Shared<std.sync.Atomic<u64>>) needs { CameraSys } {
+    CameraSys.destroy(cam.with { c => c.swap(0, .SeqCst) })
+}
+
+priv fn rgba_len(w: u32, h: u32) -> u64 { w.to_u64() * h.to_u64() * 4 }
+
+priv fn check(cam: u64, code: i32) needs { CameraSys } fails { CameraError } {
+    if code == OK { return }
+    if code == ERR_INVALID { fail CameraError.Invalid }
+    if code == ERR_NO_FRAME { fail CameraError.NoFrame }
+    if code == ERR_PERMISSION { fail CameraError.NotAllowed }
+    if code == ERR_NO_DEVICE { fail CameraError.NoDevice }
+    if code == ERR_NO_USAGE_TEXT { fail CameraError.NoUsageText }
+    let said = if code == ERR_FAILED { last_error(cam) } else { "" }
+    fail CameraError.System { message: if said.is_empty() { "The camera gave error $code." } else { said } }
+}
+
+priv fn permission_of(cam: u64) -> Permission needs { CameraSys } {
+    let status = CameraSys.permission_status(cam)
+    if status == PERMISSION_AUTHORIZED { return .Authorized }
+    if status == PERMISSION_DENIED { return .Denied }
+    if status == PERMISSION_RESTRICTED { return .Restricted }
+    .NotDetermined
+}
+
+/// What a string getter wrote. Empty when the text outgrew the buffer.
+priv fn text_of(bytes: Vec<u8>, len: u64) -> str {
+    if len > bytes.len() { "" } else { std.text.from_utf8_lossy(bytes[0..len]) }
+}
+
+// Long enough for any of these texts, so one call does unless the first says otherwise.
+priv const TEXT_CAP: u64 = 256
+
+priv fn last_error(cam: u64) -> str needs { CameraSys } {
+    let out = Vec.filled<u8>(TEXT_CAP, 0)
+    let len = CameraSys.last_error(cam, mut out.view_of_mut())
+    if len > out.len() {
+        out.resize_u8(len, 0)
+        len = CameraSys.last_error(cam, mut out.view_of_mut())
+    }
+    text_of(out, len)
+}
+
+priv fn device_id(cam: u64, index: u32) -> str needs { CameraSys } {
+    let out = Vec.filled<u8>(TEXT_CAP, 0)
+    let len = CameraSys.device_id(cam, index, mut out.view_of_mut())
+    if len > out.len() {
+        out.resize_u8(len, 0)
+        len = CameraSys.device_id(cam, index, mut out.view_of_mut())
+    }
+    text_of(out, len)
+}
+
+priv fn device_name(cam: u64, index: u32) -> str needs { CameraSys } {
+    let out = Vec.filled<u8>(TEXT_CAP, 0)
+    let len = CameraSys.device_name(cam, index, mut out.view_of_mut())
+    if len > out.len() {
+        out.resize_u8(len, 0)
+        len = CameraSys.device_name(cam, index, mut out.view_of_mut())
+    }
+    text_of(out, len)
+}
+
+// ---- Fake ----
+
+/// What the fake camera is like and what it was asked to do. Read and changed through `CameraFake`.
+pub struct FakeCamera {
+    pub open: bool = false
+    pub demo: bool = false
+    /// A `SESSION_*` value.
+    pub session: u32 = SESSION_IDLE
+    pub permission: Permission = .Authorized
+    /// Shown with `SESSION_ERROR`.
+    pub error: str = ""
+    /// What the next `start`, `capture_png` and `open` fail with, until cleared.
+    pub start_error: Option<CameraError> = .None
+    pub capture_error: Option<CameraError> = .None
+    pub open_error: Option<CameraError> = .None
+    pub devices: Vec<glance.CameraDevice> = [
+        glance.CameraDevice { id: "fake-0", name: "Fake Camera" }
+        glance.CameraDevice { id: "fake-1", name: "Spare Camera" }
+    ]
+    pub active: Option<u32> = .Some(0)
+    pub mirrored: bool = true
+    pub zoom: f32 = glance.ZOOM_MIN
+    pub frozen: bool = false
+    /// The raw frame: its size, or 0 x 0 for none, and the shade that tells frames apart.
+    pub raw_w: u32 = 0
+    pub raw_h: u32 = 0
+    pub shade: u8 = 0
+    pub generation: u64 = 0
+    /// The last captured picture, in RGBA.
+    pub photo: Option<image.Image> = .None
+    /// Waiting for `drain_wake`.
+    pub events: CameraEvents = CameraEvents {}
+    pub timestamp: str = "2026-01-02-030405"
+    /// Every call that changes something, oldest first, as `name` or `name argument`.
+    pub calls: Vec<str> = []
+}
+
+/// As if the camera delivered a `w` x `h` frame. Ignored while frozen, as the real one does.
+priv fn FakeCamera.deliver(mut f: FakeCamera, w: u32, h: u32, shade: u8) {
+    if f.frozen { return }
+    f.raw_w = w
+    f.raw_h = h
+    f.shade = shade
+    f.touch()
+}
+
+/// The picture changed.
+priv fn FakeCamera.touch(mut f: FakeCamera) {
+    if f.raw_w == 0 { return }
+    f.generation = f.generation + 1
+    f.events.frame = true
+}
+
+priv fn FakeCamera.become(mut f: FakeCamera, session: u32) {
+    if f.session == session { return }
+    f.session = session
+    f.events.session = true
+}
+
+priv fn fake_side(raw: u32, zoom: f32) -> u32 {
+    std.num.max<u32>((raw.to_f32() / zoom + 0.001).to_u32() / 2 * 2, 2)
+}
+
+priv fn FakeCamera.dims(f: FakeCamera) -> (u32, u32) {
+    if f.raw_w == 0 { return (0, 0) }
+    (fake_side(f.raw_w, f.zoom), fake_side(f.raw_h, f.zoom))
+}
+
+/// The picture as RGBA: red grows from left to right in the raw frame and green from top to bottom.
+priv fn FakeCamera.picture(f: FakeCamera, out_w: u32, out_h: u32) -> Vec<u8> {
+    let (w, h) = f.dims()
+    let px = Vec.with_capacity<u8>(rgba_len(out_w, out_h))
+    for y in 0..out_h {
+        let sy = (f.raw_h - h) / 2 + y * h / out_h
+        for x in 0..out_w {
+            let from_left = x * w / out_w
+            let sx = (f.raw_w - w) / 2 + if f.mirrored { w - 1 - from_left } else { from_left }
+            px.push((sx * 255 / std.num.max<u32>(f.raw_w - 1, 1)).to_u8())
+            px.push((sy * 255 / std.num.max<u32>(f.raw_h - 1, 1)).to_u8())
+            px.push(f.shade)
+            px.push(255)
+        }
+    }
+    px
+}
+
+priv fn FakeCamera.check_open(f: FakeCamera) fails { CameraError } {
+    if !f.open { fail CameraError.Invalid }
+}
+
+priv fn FakeCamera.close(mut f: FakeCamera) {
+    f.open = false
+    f.drop_picture()
+    f.become(SESSION_IDLE)
+    f.events = CameraEvents {}
+}
+
+priv fn FakeCamera.drop_picture(mut f: FakeCamera) {
+    f.frozen = false
+    f.raw_w = 0
+    f.raw_h = 0
+    f.photo = .None
+}
+
+priv fn FakeCamera.do_open(mut f: FakeCamera, demo: bool) fails { CameraError } {
+    f.calls.push("open $demo")
+    f.close()
+    if f.open_error is .Some(e) { fail e.clone() }
+    f.open = true
+    f.demo = demo
+    f.mirrored = true
+    f.zoom = glance.ZOOM_MIN
+    f.generation = 0
+}
+
+priv fn FakeCamera.do_start(mut f: FakeCamera) fails { CameraError } {
+    f.calls.push("start")
+    f.check_open()?
+    if f.start_error is .Some(e) { fail e.clone() }
+    if !f.demo && !(f.permission is .Authorized) { fail CameraError.NotAllowed }
+    if f.active.is_none() && f.devices.len() > 0 { f.active = .Some(0) }
+    if f.active.is_none() {
+        f.become(SESSION_NO_CAMERA)
+        fail CameraError.NoDevice
+    }
+    f.become(SESSION_RUNNING)
+}
+
+priv fn FakeCamera.do_select(mut f: FakeCamera, index: u32) fails { CameraError } {
+    f.calls.push("select_device $index")
+    f.check_open()?
+    if index.to_u64() >= f.devices.len() { fail CameraError.NoDevice }
+    f.frozen = false
+    if f.active == .Some(index) { return }
+    f.active = .Some(index)
+    f.events.devices = true
+}
+
+priv fn FakeCamera.do_freeze(mut f: FakeCamera, on: bool) fails { CameraError } {
+    f.calls.push("set_frozen $on")
+    f.check_open()?
+    if on && f.raw_w == 0 { fail CameraError.NoFrame }
+    f.frozen = on
+}
+
+priv fn FakeCamera.do_zoom(mut f: FakeCamera, zoom: f32) -> f32 {
+    f.calls.push("set_zoom $zoom")
+    if std.f32.is_nan(zoom) { return f.zoom }
+    let before = f.dims()
+    f.zoom = glance.clamp_zoom(zoom)
+    if f.dims() != before { f.touch() }
+    f.zoom
+}
+
+priv fn FakeCamera.do_copy(f: FakeCamera, mut pixels: Vec<u8>) -> FrameInfo fails { CameraError } {
+    f.check_open()?
+    let (width, height) = f.dims()
+    if width == 0 { fail CameraError.NoFrame }
+    pixels = f.picture(width, height)
+    swap_red_blue(mut pixels)
+    FrameInfo { width, height, generation: f.generation }
+}
+
+priv fn FakeCamera.do_capture(mut f: FakeCamera) -> Photo fails { CameraError } {
+    f.calls.push("capture_png")
+    f.check_open()?
+    if f.capture_error is .Some(e) { fail e.clone() }
+    let (width, height) = f.dims()
+    if width == 0 { fail CameraError.NoFrame }
+    let shot = image.Image { w: width, h: height, pixels: f.picture(width, height) }
+    let png = try { image.png_encode(shot)? } catch {
+        e => { fail CameraError.System { message: "The fake photo could not be encoded: $e" } }
+    }
+    f.photo = .Some(shot)
+    Photo { png, width, height }
+}
+
+priv fn FakeCamera.do_thumb(f: FakeCamera, max_edge: u32) -> ThumbPixels fails { CameraError } {
+    f.check_open()?
+    let (w, h) = f.dims()
+    let source = if f.photo is .Some(shot) { shot.clone() } else { image.Image { w, h, pixels: f.picture(w, h) } }
+    if source.w == 0 { fail CameraError.NoFrame }
+    let edge = std.num.clamp<u32>(max_edge, 16, THUMB_EDGE_MAX)
+    let longer = std.num.max<u32>(source.w, source.h)
+    if longer <= edge { return ThumbPixels { width: source.w, height: source.h, rgba: source.pixels.clone() } }
+    let width = std.num.max<u32>((source.w * edge + longer / 2) / longer, 1)
+    let height = std.num.max<u32>((source.h * edge + longer / 2) / longer, 1)
+    let rgba = Vec.with_capacity<u8>(rgba_len(width, height))
+    for y in 0..height {
+        for x in 0..width {
+            let at = rgba_len(y * source.h / height * source.w + x * source.w / width, 1)
+            for i in 0..4 { rgba.push(source.pixels[at + i]) }
+        }
+    }
+    ThumbPixels { rgba, width, height }
+}
+
+priv fn FakeCamera.do_render(mut f: FakeCamera, w: u32, h: u32, t_ns: u64) fails { CameraError } {
+    f.check_open()?
+    let fits = w >= 16 && h >= 16 && w <= 4096 && h <= 4096 && w % 2 == 0 && h % 2 == 0
+    if !f.demo || !fits { fail CameraError.Invalid }
+    // One shade for each hundredth of a second.
+    f.deliver(w, h, (t_ns / 10_000_000 % 256).to_u8())
+}
+
+priv fn swap_red_blue(mut px: Vec<u8>) {
+    for i in 0..px.len() / 4 {
+        let red = px[i * 4]
+        px[i * 4] = px[i * 4 + 2]
+        px[i * 4 + 2] = red
+    }
+}
+
+/// Steers `CameraHost.Fake`.
+pub service CameraFake {
+    fn camera(change: |mut FakeCamera| -> ())
+}
+
+/// A camera in memory. It delivers only the frames that `render_demo_frame`
+/// gives it.
+pub layer CameraHost.Fake: CameraHost, CameraFake {
+    let fake: std.sync.Shared<std.sync.Mutex<FakeCamera>> = std.sync.Shared.new_mutex<FakeCamera>(FakeCamera {})
+
+    fn camera(change: |mut FakeCamera| -> ()) { fake.with_mutex({ mut f => change(mut f) }) }
+
+    fn open(demo: bool) fails { CameraError } { fake.with_mutex<FakeCamera, Result<(), CameraError>>({ mut f => try f.do_open(demo) })? }
+    fn close() { fake.with_mutex({ mut f => { f.calls.push("close"); f.close() } }) }
+
+    fn start() fails { CameraError } { fake.with_mutex<FakeCamera, Result<(), CameraError>>({ mut f => try f.do_start() })? }
+    fn stop() { fake.with_mutex({ mut f => { f.calls.push("stop"); f.become(SESSION_IDLE) } }) }
+    fn is_running() -> bool {
+        fake.with_mutex({ mut f => f.session == SESSION_STARTING || f.session == SESSION_RUNNING })
+    }
+    fn status_snapshot() -> glance.CameraStatus {
+        fake.with_mutex({ mut f => if f.open { status_of(f.session, f.permission, f.error) } else { CameraError.Invalid.status() } })
+    }
+
+    fn wake_fd() -> Option<i32> { .None }
+    fn drain_wake() -> CameraEvents {
+        fake.with_mutex({ mut f => { let events = f.events; f.events = CameraEvents {}; events } })
+    }
+
+    fn permission_status() -> Permission { fake.with_mutex({ mut f => if f.demo { .Authorized } else { f.permission } }) }
+    fn request_permission() fails { CameraError } {
+        fake.with_mutex<FakeCamera, Result<(), CameraError>>({ mut f => { f.calls.push("request_permission"); try f.check_open() } })?
+    }
+    fn open_privacy_settings() -> bool {
+        fake.with_mutex({ mut f => { f.calls.push("open_privacy_settings"); true } })
+    }
+
+    fn list_devices() -> Vec<glance.CameraDevice> { fake.with_mutex({ mut f => f.devices.clone() }) }
+    fn active_device_index() -> Option<u32> { fake.with_mutex({ mut f => f.active }) }
+    fn select_device(index: u32) fails { CameraError } { fake.with_mutex<FakeCamera, Result<(), CameraError>>({ mut f => try f.do_select(index) })? }
+    fn refresh_devices() -> u32 {
+        fake.with_mutex({ mut f => { f.calls.push("refresh_devices"); f.devices.len().to_u32() } })
+    }
+
+    fn set_mirrored(on: bool) {
+        fake.with_mutex({ mut f => {
+            f.calls.push("set_mirrored $on")
+            if f.mirrored != on { f.mirrored = on; f.touch() }
+        } })
+    }
+    fn set_zoom(zoom: f32) -> f32 { fake.with_mutex({ mut f => f.do_zoom(zoom) }) }
+    fn set_frozen(on: bool) fails { CameraError } { fake.with_mutex<FakeCamera, Result<(), CameraError>>({ mut f => try f.do_freeze(on) })? }
+
+    fn frame_generation() -> u64 { fake.with_mutex({ mut f => f.generation }) }
+    fn frame_dims() -> (u32, u32) { fake.with_mutex({ mut f => f.dims() }) }
+    fn copy_frame_bgra(mut pixels: Vec<u8>) -> FrameInfo fails { CameraError } {
+        let copy: Vec<u8> = []
+        let info = fake.with_mutex<FakeCamera, Result<FrameInfo, CameraError>>({ mut f => try f.do_copy(mut copy) })?
+        pixels = move copy
+        info
+    }
+
+    fn capture_png() -> Photo fails { CameraError } { fake.with_mutex<FakeCamera, Result<Photo, CameraError>>({ mut f => try f.do_capture() })? }
+    fn copy_thumb_rgba(max_edge: u32) -> ThumbPixels fails { CameraError } {
+        fake.with_mutex<FakeCamera, Result<ThumbPixels, CameraError>>({ mut f => try f.do_thumb(max_edge) })?
+    }
+    fn local_timestamp() -> str { fake.with_mutex({ mut f => f.timestamp.clone() }) }
+
+    fn play_shutter_sound() { fake.with_mutex({ mut f => f.calls.push("play_shutter_sound") }) }
+    fn play_tick_sound() { fake.with_mutex({ mut f => f.calls.push("play_tick_sound") }) }
+
+    fn set_demo_mode(on: bool) {
+        fake.with_mutex({ mut f => {
+            f.calls.push("set_demo_mode $on")
+            if f.demo != on {
+                f.demo = on
+                f.drop_picture()
+                f.become(SESSION_IDLE)
+            }
+        } })
+    }
+    fn render_demo_frame(width: u32, height: u32, t_ns: u64) fails { CameraError } {
+        fake.with_mutex<FakeCamera, Result<(), CameraError>>({ mut f => try f.do_render(width, height, t_ns) })?
+    }
+}

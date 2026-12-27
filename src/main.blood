@@ -1,4 +1,19 @@
-/// Glance's entry point. A placeholder until the window loop lands.
+/// Glance's entry point.
 namespace glance
 
-pub fn main() -> u8 { 0 }
+/// Exits with 0 when done, 1 when a render failed and 2 when it could not begin.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, glance.camera.CameraSys, glance.camera.CameraHost.Live } {
+        try {
+            match glance.cli.parse(std.os.args())? {
+                .Live { demo } => glance.live.run(demo)
+                .Render { shot } => glance.scenes.render(shot)
+            }
+        } catch {
+            glance.cli.Bad { message } => {
+                std.sys.Stdio.eprintln("Glance: $message\n${glance.cli.USAGE}")
+                2
+            }
+        }
+    }
+}

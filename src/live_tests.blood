@@ -1,0 +1,205 @@
+namespace glance.live
+
+const HOME: str = "/Users/ada"
+const T0: u64 = 100_000_000_000
+
+/// A real off-screen surface, so textures are really uploaded and freed.
+fn surface() -> ui.Window needs { ui.WindowHost } {
+    ui.Window.open(480.0, 360.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+}
+
+fn scene() -> ui.Scene<glance.Msg> { ui.Scene.new<glance.Msg>(480.0, 360.0) }
+
+/// Live with one demo picture on screen.
+fn started(mut sh: ui.Window) -> Live needs { ui.WindowHost, glance.camera.CameraHost } {
+    let l = Live.new(glance.AppState.new(ui.WindowHost.now_ns()), true)
+    let opened = try glance.camera.CameraHost.open(true)
+    assert opened.is_ok()
+    begin_camera(mut l)
+    next_demo_frame(mut l, mut sh)
+    l
+}
+
+fn calm() -> Live { Live.new(glance.AppState { status: .Live, feed_w: 16, feed_h: 16, ..glance.AppState.new(T0) }, false) }
+
+test "the demo starts live, with its cameras and a picture" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake } {
+        let sh = surface()
+        defer sh.close()
+        assert sh.is_open()
+        let l = started(mut sh)
+        assert l.s.status is .Live
+        assert l.s.devices.len() == 2 && l.s.active_device == .Some(0)
+        assert l.s.feed_w == DEMO_W && l.s.feed_h == DEMO_H
+    }
+}
+
+test "photos are saved, share one texture and are deleted" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        let texture: u32 = 0
+        for n in 0u64..3 {
+            send(mut l, .Shutter)
+            perform_all(mut l, mut w, mut sh)
+            assert !l.s.capturing && !l.s.preview_open
+            let .Some(thumb) = l.s.thumb else { assert false; return }
+            if n > 0 { assert thumb.image == texture }
+            texture = thumb.image
+        }
+        let dir = "$HOME/Pictures/Glance"
+        assert std.sys.Fs.list(dir)?.len() == 3
+        let .Some(photo) = l.s.last_photo.clone() else { assert false; return }
+        assert photo.path == "$dir/Glance-2026-01-02-030405-3.png" && photo.width == DEMO_W
+
+        send(mut l, .CopyPhoto)
+        send(mut l, .RevealPhoto)
+        perform_all(mut l, mut w, mut sh)
+        assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history().len() == 1
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files() == [photo.path.clone()]
+        assert l.s.toast is .Some(t) && t.message == "Copied to clipboard"
+
+        send(mut l, .DeletePhoto)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.last_photo.is_none() && l.s.thumb.is_none()
+        assert !std.sys.Fs.exists(photo.path)?
+    }
+}
+
+test "deleting a photo that is already gone still clears it" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        send(mut l, .Shutter)
+        perform_all(mut l, mut w, mut sh)
+        let .Some(photo) = l.s.last_photo.clone() else { assert false; return }
+        std.sys.Fs.remove(photo.path)?
+        send(mut l, .DeletePhoto)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.last_photo.is_none()
+    }
+}
+
+test "a photo that can't be taken or saved says so and frees the shutter" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        send(mut l, .Shutter)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.toast is .Some(t) && t.message == "There is no folder to save photos in"
+
+        std.sys.Env.TestControl.set("HOME", HOME)
+        glance.camera.CameraFake.camera({ mut f => f.capture_error = .Some(glance.camera.CameraError.System { message: "Full." }) })
+        send(mut l, .Shutter)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.toast is .Some(t) && t.message == "Full." && t.kind is .Failure
+        assert !l.s.capturing && l.s.last_photo.is_none()
+    }
+}
+
+test "the camera starts by itself once permission is given" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake } {
+        let sh = surface()
+        defer sh.close()
+        let l = Live.new(glance.AppState.new(ui.WindowHost.now_ns()), false)
+        glance.camera.CameraHost.open(false)?
+        glance.camera.CameraFake.camera({ mut f => f.permission = .NotDetermined })
+        begin_camera(mut l)
+        assert l.s.status is .Starting
+        assert !glance.camera.CameraHost.is_running()
+
+        glance.camera.CameraFake.camera({ mut f => { f.permission = .Denied; f.events.permission = true } })
+        hear_camera(mut l, mut sh)
+        assert l.s.status is .PermissionDenied
+
+        glance.camera.CameraFake.camera({ mut f => { f.permission = .Authorized; f.events.permission = true } })
+        hear_camera(mut l, mut sh)
+        assert l.s.status is .Live && glance.camera.CameraHost.is_running()
+    }
+}
+
+test "choosing a camera after an error starts it" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake } {
+        let sh = surface()
+        defer sh.close()
+        let l = Live.new(glance.AppState.new(ui.WindowHost.now_ns()), false)
+        glance.camera.CameraHost.open(false)?
+        begin_camera(mut l)
+        glance.camera.CameraFake.camera({ mut f => { f.session = glance.camera.SESSION_ERROR; f.events.session = true } })
+        hear_camera(mut l, mut sh)
+        assert l.s.status is .Error
+        select_camera(mut l, 1)
+        assert l.s.status is .Live && l.s.active_device == .Some(1)
+        select_camera(mut l, 9)
+        assert l.s.toast is .Some(t) && t.kind is .Failure
+        assert l.s.active_device == .Some(1)
+    }
+}
+
+test "a freeze the camera refuses is taken back" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = calm()
+        glance.camera.CameraHost.open(true)?
+        send(mut l, .ToggleFreeze)
+        perform_all(mut l, mut w, mut sh)
+        assert !l.s.frozen && l.s.toast is .Some(t) && t.kind is .Failure
+    }
+}
+
+test "mirroring a frozen picture shows at once" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory } {
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        send(mut l, .ToggleFreeze)
+        perform_all(mut l, mut w, mut sh)
+        let (before, left) = (l.shown, l.pixels[2])
+        send(mut l, .ToggleMirror)
+        perform_all(mut l, mut w, mut sh)
+        assert l.shown > before && l.pixels[2] != left
+    }
+}
+
+test "the loop sleeps until something is due" {
+    let l = calm()
+    assert l.nap_ms(true, T0) == FRAME_MS
+    assert l.nap_ms(false, T0) == IDLE_MS
+    // The HUD hides 10 ms from now.
+    assert l.nap_ms(false, T0 + glance.HUD_IDLE_NS - 10 * glance.NS_PER_MS) == 10
+    l.advance(T0 + glance.HUD_IDLE_NS, false)
+    assert !l.s.hud_visible() && l.nap_ms(false, l.s.now_ns) == IDLE_MS
+    l.s.countdown = .Some(glance.Countdown.new(3, l.s.now_ns))
+    assert l.nap_ms(false, l.s.now_ns) == FRAME_MS
+}
+
+test "only changes on screen ask for a frame, and touching brings the HUD back" {
+    let l = calm()
+    l.dirty = false
+    l.advance(T0 + glance.NS_PER_SEC, false)
+    assert !l.dirty
+    l.advance(T0 + glance.HUD_IDLE_NS, false)
+    assert l.dirty && !l.s.hud_visible()
+    l.dirty = false
+    l.advance(T0 + glance.HUD_IDLE_NS + glance.NS_PER_SEC, true)
+    assert l.dirty && l.s.hud_visible()
+}
+
+test "pointer and keys count as touching, resizes do not" {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: 0, b: 0, t_ns: 0 }
+    assert !touched([ev])
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_SCROLL, ui.engine.EV_KEY, ui.engine.EV_TEXT] {
+        assert touched([ev, ui.engine.HostEvent { kind, ..ev }])
+    }
+}

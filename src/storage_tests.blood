@@ -1,0 +1,129 @@
+namespace glance.storage
+
+const DIR: str = "/Users/ada/Pictures/Glance"
+
+fn png() -> Vec<u8> { [137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3] }
+
+test "photos go to Pictures/Glance in the home folder" {
+    assert photos_dir("/Users/ada", "/tmp/t") == .Some(DIR)
+    assert photos_dir("/Users/ada//", "") == .Some(DIR)
+    assert photos_dir("/", "") == .Some("/Pictures/Glance")
+}
+
+test "without a home folder photos stay private to the user" {
+    assert photos_dir("", "/var/folders/x/T/") == .Some("/var/folders/x/T/Glance")
+    assert photos_dir("", "") == .None
+}
+
+test "the home folder comes from HOME" {
+    provide { std.sys.Env.Test } {
+        assert resolve_photos_dir() == .None
+        std.sys.Env.TestControl.set("TMPDIR", "/var/folders/x/T/")
+        assert resolve_photos_dir() == .Some("/var/folders/x/T/Glance")
+        std.sys.Env.TestControl.set("HOME", "/Users/ada")
+        assert resolve_photos_dir() == .Some(DIR)
+    }
+}
+
+test "file names count up from 2" {
+    assert format_filename("2026-01-02-030405", 0) == "Glance-2026-01-02-030405.png"
+    assert format_filename("X", 1) == "Glance-X-2.png"
+    assert format_filename("X", 2) == "Glance-X-3.png"
+}
+
+test "saving makes the folder and describes the photo" {
+    provide { std.sys.MemFs } {
+        let p = save_photo_png(DIR, "X", png(), 4, 3)?
+        assert p == glance.CapturedPhoto {
+            path: "$DIR/Glance-X.png", file_name: "Glance-X.png", width: 4, height: 3, size_bytes: 11, timestamp_label: "X"
+        }
+        assert std.sys.Fs.read(p.path)? == png()
+        assert std.sys.Fs.list(DIR)?.len() == 1
+    }
+}
+
+test "photos in the same second keep their own files" {
+    provide { std.sys.MemFs } {
+        for want in ["Glance-X.png", "Glance-X-2.png", "Glance-X-3.png"] {
+            let bytes = std.bytes.of_str(want)
+            assert save_photo_png(DIR, "X", bytes, 1, 1)?.file_name == want
+        }
+        assert std.sys.Fs.read_text("$DIR/Glance-X.png")? == "Glance-X.png"
+        assert std.sys.Fs.read_text("$DIR/Glance-X-3.png")? == "Glance-X-3.png"
+        let (path, name) = choose_unique_path(DIR, "X")
+        assert path == "$DIR/Glance-X-4.png" && name == "Glance-X-4.png"
+    }
+}
+
+test "running out of names fails instead of replacing a photo" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(DIR)?
+        for i in 0u64..MAX_NAME_TRIES { std.sys.Fs.write("$DIR/${format_filename("X", i)}", [1])? }
+        let kind: Option<std.sys.IoKind> = try { let _ = save_photo_png(DIR, "X", png(), 1, 1)?; .None } catch { e => .Some(e.kind) }
+        assert kind == .Some(.Exists)
+        assert std.sys.Fs.read("$DIR/${format_filename("X", MAX_NAME_TRIES - 1)}")? == [1]
+    }
+}
+
+test "deleting removes the file and reports a missing one" {
+    provide { std.sys.MemFs } {
+        let p = save_photo_png(DIR, "X", png(), 1, 1)?
+        delete_photo(p.path)?
+        assert !std.sys.Fs.exists(p.path)?
+        let kind: Option<std.sys.IoKind> = try { delete_photo(p.path)?; .None } catch { e => .Some(e.kind) }
+        assert kind == .Some(.NotFound)
+    }
+}
+
+test "copying puts the PNG on the clipboard" {
+    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+        let p = save_photo_png(DIR, "X", png(), 1, 1)?
+        copy_photo_to_clipboard(p.path)?
+        assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history() == [png()]
+        assert ui.desktop.clipboard_read_png()? == .Some(png())
+    }
+}
+
+test "copying a missing photo leaves the clipboard alone" {
+    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+        let failed = try { copy_photo_to_clipboard("$DIR/gone.png")?; false } catch {
+            std.sys.IoError { .. } => true
+            _ => ?
+        }
+        assert failed
+        assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history().is_empty()
+    }
+}
+
+test "revealing passes the path to the desktop" {
+    provide { ui.desktop.Host.Memory } {
+        reveal_photo("$DIR/Glance-X.png")?
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files() == ["$DIR/Glance-X.png"]
+    }
+}
+
+test "saving as copies to the chosen path and keeps the original" {
+    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+        let p = save_photo_png(DIR, "X", png(), 1, 1)?
+        std.sys.Fs.make_dir_all("/Users/ada/Desktop")?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/ada/Desktop/me.png"))
+        assert save_photo_as(p.path, p.file_name, DIR)? == .Some("/Users/ada/Desktop/me.png")
+        assert std.sys.Fs.read("/Users/ada/Desktop/me.png")? == png()
+        assert std.sys.Fs.read(p.path)? == png()
+        let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert calls.len() == 1
+        assert calls[0] == ui.desktop.SaveFileOptions {
+            title: .Some("Save Photo As"), prompt: .Some("Save"), directory: .Some(DIR)
+            default_name: .Some("Glance-X.png"), allowed_extensions: ["png"]
+        }
+    }
+}
+
+test "cancelling save as writes nothing" {
+    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+        let p = save_photo_png(DIR, "X", png(), 1, 1)?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        assert save_photo_as(p.path, p.file_name, DIR)? == .None
+        assert std.sys.Fs.list(DIR)?.len() == 1
+    }
+}

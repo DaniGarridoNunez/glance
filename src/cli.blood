@@ -1,0 +1,80 @@
+/// What the command line asks for.
+namespace glance.cli
+
+pub const USAGE: str = "usage: Glance [--demo]\n       Glance --headless-render OUT.png [--scene NAME] [--frames N] [--width W] [--height H]"
+
+const MAX_FRAMES: u64 = 600
+const MAX_SIDE: u64 = 4096
+
+@derive(Eq, Show)
+pub enum Mode {
+    /// The window. `demo` shows synthetic frames and never touches a camera.
+    Live { demo: bool }
+    /// One scene drawn off screen into a PNG.
+    Render { shot: Shot }
+}
+
+@derive(Eq, Show)
+pub struct Shot {
+    pub path: str
+    pub scene: str = "default"
+    pub frames: u64 = 4
+    /// In points; the PNG has twice as many pixels each way.
+    pub width: u64 = 960
+    pub height: u64 = 640
+}
+
+@derive(Eq, Show)
+pub struct Bad { pub message: str }
+
+pub fn parse(args: Vec<str>) -> Mode fails { Bad } {
+    let demo = false
+    let path: Option<str> = .None
+    let shot = Shot { path: "" }
+    let only_render: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--demo" {
+            demo = true
+            continue
+        }
+        if !takes_value(flag) {
+            fail Bad { message: "unknown option $flag" }
+        }
+        let .Some(value) = args.get_cloned(i) else { fail Bad { message: "$flag needs a value" } }
+        i += 1
+        if flag == "--headless-render" {
+            path = .Some(value)
+            continue
+        }
+        if flag == "--scene" {
+            shot.scene = value
+        } else if flag == "--frames" {
+            shot.frames = number(flag, value, 1, MAX_FRAMES)?
+        } else if flag == "--width" {
+            shot.width = number(flag, value, glance.WINDOW_MIN_W.to_u64(), MAX_SIDE)?
+        } else {
+            shot.height = number(flag, value, glance.WINDOW_MIN_H.to_u64(), MAX_SIDE)?
+        }
+        only_render = .Some(flag)
+    }
+    if move path is .Some(p) {
+        if demo { fail Bad { message: "--headless-render already uses the demo picture" } }
+        shot.path = p
+        return .Render { shot }
+    }
+    if only_render is .Some(flag) { fail Bad { message: "$flag needs --headless-render" } }
+    .Live { demo }
+}
+
+fn takes_value(flag: str) -> bool {
+    match flag { "--headless-render" | "--scene" | "--frames" | "--width" | "--height" => true, _ => false }
+}
+
+fn number(flag: str, text: str, lo: u64, hi: u64) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(text) ?? 0
+    if n < lo || n > hi { fail Bad { message: "$flag takes a number from $lo to $hi" } }
+    n
+}

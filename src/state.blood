@@ -5,7 +5,7 @@
 /// - `glance.reducer.update(mut s: glance.AppState, move msg: glance.Msg)` is the only code that
 ///   changes `AppState`. It never touches the host; it pushes `SideEffect`s onto `s.effects`.
 /// - `glance.view.draw(s: glance.AppState, mut v: ui.View<glance.Msg>)` only reads.
-/// - `glance.main` owns the window and camera. Each turn it polls, sends `.Tick` and any camera
+/// - `glance.live` owns the window and camera. Each turn it polls, sends `.Tick` and any camera
 ///   messages, then takes `s.effects` and performs them in order, reporting back with messages.
 ///
 /// All `*_ns` values are `ui.WindowHost.now_ns()`. `s.now_ns` is the last `.Tick`, so `update` and
@@ -206,7 +206,7 @@ pub struct CapturedPhoto {
     pub timestamp_label: str
 }
 
-/// The last photo's texture. `glance.main` owns it: it calls `Window.release_image` before replacing
+/// The last photo's texture. `glance.live` owns it: it calls `Window.release_image` before replacing
 /// or dropping it. Draw it with `ui.ImageId { raw: image }`.
 @derive(Copy, Eq, Show)
 pub struct Thumb {
@@ -236,7 +236,7 @@ pub fn Toast.is_expired(t: Toast, now_ns: u64) -> bool { elapsed_ns(t.started_ns
 pub struct AppState {
     pub now_ns: u64 = 0
 
-    // Camera, as last reported by `glance.main`.
+    // Camera, as last reported by `glance.live`.
     pub status: CameraStatus = .Starting
     pub devices: Vec<CameraDevice> = []
     pub active_device: Option<u32> = .None
@@ -277,7 +277,7 @@ pub struct AppState {
     pub toast: Option<Toast> = .None
     pub last_activity_ns: u64 = 0
 
-    /// Work for `glance.main`, oldest first.
+    /// Work for `glance.live`, oldest first.
     pub effects: Vec<SideEffect> = []
 }
 
@@ -306,7 +306,7 @@ pub fn AppState.can_shoot(s: AppState) -> bool {
     s.status.is_live() && !s.capturing && s.countdown.is_none() && s.feed_w > 0 && !s.preview_open
 }
 
-/// Whether the picture changes with time alone, so `glance.main` must redraw every frame.
+/// Whether the picture changes with time alone, so `glance.live` must redraw every frame.
 pub fn AppState.is_animating(s: AppState) -> bool { s.countdown.is_some() || s.flash_started_ns.is_some() }
 
 // ---- Messages ----
@@ -372,7 +372,7 @@ pub enum Msg {
     ClosePopover
     /// ?
     ToggleShortcuts
-    /// Escape. Closes one thing: shortcuts, preview, popover, countdown, then freeze.
+    /// Escape. Ends one thing: countdown, custom timer edit, popover, shortcuts, preview, then freeze.
     Escape
 
     // The last photo.
@@ -384,12 +384,12 @@ pub enum Msg {
     SavePhotoAs
     DeletePhoto
 
-    // Reports from `glance.main`.
+    // Reports from `glance.live`.
     CameraStatusChanged { status: CameraStatus }
     DevicesChanged { devices: Vec<CameraDevice>, active: Option<u32> }
     /// New pixels are in `FEED_SLOT`.
     FeedUploaded { width: u32, height: u32 }
-    /// The photo is on disk. Opens the preview.
+    /// The photo is on disk. The live picture stays; the thumbnail opens the preview.
     PhotoSaved { photo: CapturedPhoto, thumb: Option<Thumb> }
     PhotoFailed { message: str }
     /// The file is gone and its texture released.
@@ -399,7 +399,7 @@ pub enum Msg {
     Quit
 }
 
-/// Work the reducer asks `glance.main` to do.
+/// Work the reducer asks `glance.live` to do.
 @derive(Eq, Show)
 pub enum SideEffect {
     SetMirrored { on: bool }

@@ -1,0 +1,26 @@
+namespace glance.cli
+
+fn complaint(args: Vec<str>) -> str { try { let _ = parse(args)?; "" } catch { Bad { message } => message } }
+
+test "no arguments open the camera and --demo opens the demo" {
+    assert parse([])? == .Live { demo: false }
+    assert parse(["--demo"])? == .Live { demo: true }
+}
+
+test "a render has defaults and takes its options in any order" {
+    assert parse(["--headless-render", "a.png"])? == .Render {
+        shot: Shot { path: "a.png", scene: "default", frames: 4, width: 960, height: 640 }
+    }
+    assert parse(["--width", "480", "--scene", "timer", "--headless-render", "a.png", "--height", "360", "--frames", "9"])? == .Render {
+        shot: Shot { path: "a.png", scene: "timer", frames: 9, width: 480, height: 360 }
+    }
+}
+
+test "mistakes are explained" {
+    assert complaint(["--dmeo"]) == "unknown option --dmeo"
+    assert complaint(["--headless-render"]) == "--headless-render needs a value"
+    assert complaint(["--scene", "timer"]) == "--scene needs --headless-render"
+    assert complaint(["--headless-render", "a.png", "--frames", "0"]) == "--frames takes a number from 1 to 600"
+    assert complaint(["--headless-render", "a.png", "--width", "wide"]) == "--width takes a number from 480 to 4096"
+    assert complaint(["--headless-render", "a.png", "--demo"]) == "--headless-render already uses the demo picture"
+}
