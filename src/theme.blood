@@ -105,6 +105,9 @@ pub fn pill(height: f32) -> ui.Style {
     }
 }
 
+/// A tiny number on a photo.
+pub fn tag(height: f32) -> ui.Style { ui.Style { bg: .Some(ui.Color.from_rgb(PANEL_RGB, PILL_ALPHA)), radius: height * 0.5 } }
+
 /// How a control is lit.
 @derive(Copy, Eq)
 pub enum Tone { Quiet, Raised, On, Amber, Ice, Danger, Crimson, Primary }

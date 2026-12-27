@@ -3,7 +3,10 @@
 #
 # macOS remembers the camera permission by signature, so the app is signed with the first "Apple
 # Development" certificate on this Mac. Without one it is signed ad hoc, and macOS may ask again after a
-# rebuild. SIGN=<name> requires another certificate, as scripts/release.sh does.
+# rebuild. SIGN="Developer ID Application" requires another certificate, as scripts/release.sh does.
+#
+# OUT_APP=PATH puts the app at PATH instead, in a folder on the same disk as dist/, with the bare binary
+# beside it, and leaves dist/ and build/Glance alone.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -18,7 +21,9 @@ if [ -n "${SIGN:-}" ]; then
     stamp=--timestamp
 fi
 
-APP=dist/Glance.app
+APP="${OUT_APP:-dist/Glance.app}"
+BARE=build/Glance
+[ -z "${OUT_APP:-}" ] || BARE="$(dirname "$OUT_APP")/Glance"
 mkdir -p build dist
 
 # Each run works in directories of its own, so that two at once cannot mix, and removes only those.
@@ -203,20 +208,11 @@ codesign --force --options runtime "$stamp" --entitlements assets/Glance.entitle
 codesign --verify --deep --strict "$STAGED"
 
 echo "==> Replacing $APP"
-# One step: at no moment is there no app, or half of one. The old one, if any, ends up in $STAGE_DIR.
-cat > "$BUILD_TMP/install.swift" <<'SWIFT'
-import Darwin
-
-let (staged, app) = (CommandLine.arguments[1], CommandLine.arguments[2])
-if renamex_np(staged, app, UInt32(RENAME_SWAP)) == 0 { exit(0) }
-if errno == ENOENT && renamex_np(staged, app, UInt32(RENAME_EXCL)) == 0 { exit(0) }
-perror("installing \(app)")
-exit(1)
-SWIFT
+# The old one, if any, ends up in $STAGE_DIR.
 # One run at a time, so that the app and the bare binary, for headless renders, are always of one build.
 lockf -k build/.bundle.lock bash -euo pipefail -c '
-    swift "$1/install.swift" "$2" "$3"
+    swift scripts/replace.swift "$2" "$3"
     codesign --verify --deep --strict "$3"
-    mv -f "$1/Glance" build/Glance
-' publish "$BUILD_TMP" "$STAGED" "$APP"
+    mv -f "$1/Glance" "$4"
+' publish "$BUILD_TMP" "$STAGED" "$APP" "$BARE"
 echo "OK: $APP"

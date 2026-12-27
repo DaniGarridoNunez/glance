@@ -1,7 +1,8 @@
 /// Photos on disk, and the desktop services that use them.
 ///
-/// Everything goes through `std.sys.Fs`, `std.sys.Env`, `ui.desktop.Host`, `Publisher` and `Trash`, so
-/// tests run it on `std.sys.MemFs`, `ui.desktop.Host.Memory`, `Publisher.Links` and `Trash.Folder`.
+/// Everything goes through `std.sys.Fs`, `std.sys.Env`, `ui.desktop.Host`, `glance.camera.CameraHost`,
+/// `Publisher` and `Trash`, so tests run it on `std.sys.MemFs`, `ui.desktop.Host.Memory`,
+/// `CameraHost.Fake`, `Publisher.Links` and `Trash.Folder`.
 namespace glance.storage
 
 /// Names tried for photos taken in the same second.
@@ -137,22 +138,55 @@ pub layer Trash.Folder: Trash needs { std.sys.Fs } {
 /// Moves the photo to the Trash. Nothing in Glance removes a photo for good.
 pub fn delete_photo(path: str) needs { Trash } fails { std.sys.IoError } { Trash.put(path)? }
 
-pub fn copy_photo_to_clipboard(path: str) needs { std.sys.Fs, ui.desktop.Host } fails { std.sys.IoError, ui.desktop.Error } {
-    ui.desktop.clipboard_write_png(std.sys.Fs.read(path)?)?
+// ---- Desktop ----
+
+/// The kinds of picture that the gallery lists, as `CameraHost.scan_folder` finds them.
+const PICTURE_KINDS: [str; 5] = ["png", "jpg", "jpeg", "heic", "webp"]
+
+/// The kind of picture that `name`, a path or a file name, says it is, as in `PICTURE_KINDS`.
+fn picture_kind(name: str) -> Option<str> {
+    let .Some(ext) = std.path.extension_view(name) else { return .None }
+    for kind in PICTURE_KINDS { if std.text.eq_ignore_ascii_case(ext, kind) { return .Some(kind.clone()) } }
+    .None
+}
+
+/// Copies the photo as a PNG, which every app can paste, whatever its own format is.
+pub fn copy_photo_to_clipboard(path: str) needs { std.sys.Fs, ui.desktop.Host, glance.camera.CameraHost } fails { std.sys.IoError, ui.desktop.Error, glance.camera.CameraError } {
+    let png = if picture_kind(path) == .Some("png") { std.sys.Fs.read(path)? } else { glance.camera.CameraHost.load_image_png(path)? }
+    ui.desktop.clipboard_write_png(png)?
 }
 
 /// Shows the photo in Finder. `path` must be absolute.
 pub fn reveal_photo(path: str) needs { ui.desktop.Host } fails { ui.desktop.Error } { ui.desktop.reveal_file(path)? }
 
+/// Shows the folder in Finder. `dir` must be absolute.
+pub fn reveal_folder(dir: str) needs { ui.desktop.Host } fails { ui.desktop.Error } { ui.desktop.reveal_file(dir)? }
+
+/// Asks for a folder to keep photos in, starting in `current_dir` unless that is empty, and returns its
+/// path; `.None` when the user cancels.
+pub fn choose_save_folder(current_dir: str) -> Option<str> needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Choose Save Folder")
+        prompt: .Some("Choose")
+        directory: if current_dir.is_empty() { .None } else { .Some(current_dir.clone()) }
+        can_choose_files: false
+        can_choose_directories: true
+    })?
+    let .Some(paths) = move picked else { return .None }
+    if paths.is_empty() { .None } else { .Some(paths[0].clone()) }
+}
+
 /// Asks where to save a copy, starting in `default_dir`, and returns the path chosen; `.None` when
-/// the user cancels. The save dialog has already asked before replacing a file.
+/// the user cancels. The copy has the format of the original, and so its extension. The save dialog has
+/// already asked before replacing a file.
 pub fn save_photo_as(src_path: str, default_name: str, default_dir: str) -> Option<str> needs { std.sys.Fs, ui.desktop.Host } fails { std.sys.IoError, ui.desktop.Error } {
+    let kind = picture_kind(src_path) ?? picture_kind(default_name) ?? "png"
     let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions {
         title: .Some("Save Photo As")
         prompt: .Some("Save")
         directory: .Some(default_dir.clone())
         default_name: .Some(default_name.clone())
-        allowed_extensions: ["png"]
+        allowed_extensions: [kind]
     })?
     let .Some(dest) = move picked else { return .None }
     std.sys.Fs.write_atomic(dest, std.sys.Fs.read(src_path)?)?

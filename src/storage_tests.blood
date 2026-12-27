@@ -218,22 +218,53 @@ test "deleting moves the file to the Trash and reports a missing one" {
     }
 }
 
-test "copying puts the PNG on the clipboard" {
-    provide { std.sys.MemFs, Publisher.Links, ui.desktop.Host.Memory } {
+/// A picture in `DIR` that only the camera can read, since the file itself holds no PNG.
+fn add_picture(file_name: str) -> str needs { std.sys.Fs, glance.camera.CameraFake } fails { std.sys.IoError } {
+    let path = "$DIR/$file_name"
+    std.sys.Fs.make_dir_all(DIR)?
+    std.sys.Fs.write(path, std.bytes.of_str("not a PNG"))?
+    let photo = glance.CapturedPhoto { path: path.clone(), file_name: file_name.clone(), width: 4, height: 3, size_bytes: 9, timestamp_label: "X" }
+    glance.camera.CameraFake.camera({ mut f => f.files.push(photo.clone()) })
+    path
+}
+
+test "copying a PNG puts its own bytes on the clipboard" {
+    provide { std.sys.MemFs, Publisher.Links, ui.desktop.Host.Memory, glance.camera.CameraHost.Fake } {
         let p = save_photo_png(DIR, "X", png(), 1, 1)?
         copy_photo_to_clipboard(p.path)?
         assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history() == [png()]
         assert ui.desktop.clipboard_read_png()? == .Some(png())
+
+        std.sys.Fs.write("$DIR/LOUD.PNG", png())?
+        copy_photo_to_clipboard("$DIR/LOUD.PNG")?
+        assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history() == [png(), png()]
+        // Neither went through the camera's decoder.
+        glance.camera.CameraFake.camera({ mut f => { assert f.calls.is_empty() } })
     }
 }
 
-test "copying a missing photo leaves the clipboard alone" {
-    provide { std.sys.MemFs, Publisher.Links, ui.desktop.Host.Memory } {
-        let failed = try { copy_photo_to_clipboard("$DIR/gone.png")?; false } catch {
+test "copying any other picture turns it into a PNG" {
+    provide { std.sys.MemFs, ui.desktop.Host.Memory, glance.camera.CameraHost.Fake } {
+        for name in ["a.jpg", "b.JPEG", "c.heic", "d.webp"] {
+            let path = add_picture(name)?
+            copy_photo_to_clipboard(path)?
+            let want = glance.camera.CameraHost.load_image_png(path)?
+            assert want[0..4] == png()[0..4]
+            assert ui.desktop.clipboard_read_png()? == .Some(want)
+        }
+        assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history().len() == 4
+    }
+}
+
+test "copying a photo that can't be read leaves the clipboard alone" {
+    provide { std.sys.MemFs, ui.desktop.Host.Memory, glance.camera.CameraHost.Fake } {
+        let no_file = try { copy_photo_to_clipboard("$DIR/gone.png")?; false } catch {
             std.sys.IoError { .. } => true
             _ => ?
         }
-        assert failed
+        assert no_file
+        let failed: Option<()> = try { copy_photo_to_clipboard("$DIR/gone.jpg")? }
+        assert failed.is_none()
         assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history().is_empty()
     }
 }
@@ -242,6 +273,45 @@ test "revealing passes the path to the desktop" {
     provide { ui.desktop.Host.Memory } {
         reveal_photo("$DIR/Glance-X.png")?
         assert ui.desktop.MemoryDesktopCtrl.revealed_files() == ["$DIR/Glance-X.png"]
+    }
+}
+
+test "revealing a folder passes it to the desktop" {
+    provide { ui.desktop.Host.Memory } {
+        reveal_folder(DIR)?
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files() == [DIR]
+    }
+}
+
+test "choosing a folder starts in the current one and gives the one picked" {
+    provide { ui.desktop.Host.Memory } {
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Volumes/Photos"]))
+        assert choose_save_folder(DIR)? == .Some("/Volumes/Photos")
+        let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert calls.len() == 1
+        assert calls[0] == ui.desktop.OpenFileOptions {
+            title: .Some("Choose Save Folder"), prompt: .Some("Choose"), directory: .Some(DIR)
+            can_choose_files: false, can_choose_directories: true, allows_multiple: false, allowed_extensions: []
+        }
+    }
+}
+
+test "choosing no folder gives none" {
+    provide { ui.desktop.Host.Memory } {
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+        assert choose_save_folder("")? == .None
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([]))
+        assert choose_save_folder("")? == .None
+        // Without a current folder the Mac decides where to start.
+        for call in ui.desktop.MemoryDesktopCtrl.open_calls() { assert call.directory.is_none() }
+    }
+}
+
+test "a folder picker that can't open says so" {
+    provide { ui.desktop.Host.Memory } {
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        let picked = try choose_save_folder(DIR)
+        assert picked.is_err()
     }
 }
 
@@ -268,5 +338,28 @@ test "cancelling save as writes nothing" {
         ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
         assert save_photo_as(p.path, p.file_name, DIR)? == .None
         assert std.sys.Fs.list(DIR)?.len() == 1
+    }
+}
+
+test "a copy keeps the format of its photo" {
+    let cases: Vec<(str, str, str)> = [
+        ("/p/a.png", "a.png", "png"), ("/p/a.jpg", "a.jpg", "jpg"), ("/p/a.JPEG", "a.JPEG", "jpeg")
+        ("/p/a.heic", "a.heic", "heic"), ("/p/a.webp", "a.webp", "webp")
+        // The file itself knows best, then its name; Glance's own photos are PNGs.
+        ("/p/a.jpg", "a.png", "jpg"), ("/p/a", "a.jpg", "jpg"), ("/p/a", "a", "png"), ("/p/a 10.30", "a 10.30", "png")
+    ]
+    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/p")?
+        for c in cases {
+            std.sys.Fs.write(c.0, std.bytes.of_str(c.0))?
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/p/copy"))
+            assert save_photo_as(c.0, c.1, "/p")? == .Some("/p/copy")
+            assert std.sys.Fs.read_text("/p/copy")? == c.0
+        }
+        let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert calls.len() == cases.len()
+        for i in 0..cases.len() {
+            assert calls[i].allowed_extensions == [cases[i].2.clone()] && calls[i].default_name == .Some(cases[i].1.clone())
+        }
     }
 }

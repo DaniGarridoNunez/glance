@@ -18,7 +18,9 @@ what somebody could do with it and how to see it happen. Only the newest version
 
 ## What to know
 
-- Photos are ordinary files in `~/Pictures/Glance`. They are not encrypted, and if you sync that folder,
-  the service you use gets them.
+- Photos are ordinary files in `~/Pictures/Glance`, or in the folder you choose. They are not encrypted, and
+  if you sync that folder, the service you use gets them.
+- The gallery reads the pictures in that folder, also those that Glance did not take.
+- Glance keeps the folder you choose in `~/Library/Application Support/Glance/prefs.txt`, and nothing else.
 - Deleted photos go to the Trash and stay there until you empty it.
 - Glance is written in Blood, which is pre-alpha. Its checks for memory safety may have gaps.

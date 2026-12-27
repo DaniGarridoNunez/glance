@@ -1,14 +1,18 @@
 namespace glance.view
 
+const DOCK: ui.Id = ui.key("root").child("dock_layer").child("dock")
+
 fn dock_key(name: str, full: bool = true) -> ui.Id {
-    let dock = ui.key("root").child("dock_layer").child("dock")
-    match name {
-        "shutter" => dock.child(name)
-        "thumb" | "mirror" => dock.child("left").child(name)
-        "freeze" | "ring" if full => dock.child("left").child("picture").child(name)
-        "timer" => dock.child("right").child(name)
-        _ => dock.child("right").child("tools").child(name)
+    let slot = match name {
+        "shutter" => "middle"
+        "minimize" => "end"
+        "thumb" => "photo"
+        "mirror" => "view"
+        "timer" => "clock"
+        "freeze" | "ring" if full => "picture"
+        _ => "tools"
     }
+    DOCK.child("parts").child(slot).child(name)
 }
 
 fn popover_key(row: str, name: str) -> ui.Id {
@@ -60,6 +64,14 @@ fn name(msg: glance.Msg) -> str {
         .Escape => "Escape"
         .OpenGallery => "OpenGallery"
         .CloseGallery => "CloseGallery"
+        .ToggleDockMinimized => "ToggleDockMinimized"
+        .SetGalleryMode(mode) => "SetGalleryMode $mode"
+        .SelectGalleryPhoto(index) => "SelectGalleryPhoto $index"
+        .GalleryPrev => "GalleryPrev"
+        .GalleryNext => "GalleryNext"
+        .ChooseSaveFolder => "ChooseSaveFolder"
+        .ResetSaveFolder => "ResetSaveFolder"
+        .RevealSaveFolder => "RevealSaveFolder"
         .CopyPhoto => "CopyPhoto"
         .RevealPhoto => "RevealPhoto"
         .SavePhotoAs => "SavePhotoAs"
@@ -89,6 +101,27 @@ fn with_photo() -> glance.AppState {
         path: "/tmp/g.png", file_name: "Glance 2026-12-27 at 12.40.11.png", width: 1920, height: 1080
         size_bytes: 2_340_000, timestamp_label: "27 December 2026 at 12:40:11"
     })
+    s
+}
+
+/// The gallery, open on photo `index` of `n`. Every third photo's texture is still loading.
+fn with_gallery(n: u64, index: u64) -> glance.AppState {
+    let s = with_cameras(1)
+    for i in 0..n {
+        let path = "/tmp/glance/$i.png"
+        s.gallery.push(glance.CapturedPhoto {
+            path: path.clone(), file_name: "Glance-2026-12-27-0941${10 + i}.png", width: 1280, height: 720
+            size_bytes: 1_240_000, timestamp_label: "2026-12-27-0941${10 + i}"
+        })
+        if i % 3 != 2 { s.gallery_thumbs.push(glance.GalleryThumb { path, thumb: glance.Thumb { image: 20 + i.to_u32(), width: 192, height: 108 } }) }
+    }
+    if n > 0 {
+        s.last_photo = .Some(s.gallery[0].clone())
+        s.thumb = .Some(glance.Thumb { image: 7, width: 1024, height: 576 })
+        s.gallery_preview = .Some(glance.Thumb { image: 8, width: 1024, height: 576 })
+    }
+    s.gallery_open = true
+    s.gallery_index = index
     s
 }
 
@@ -129,10 +162,23 @@ fn is_cropped_picture(w: ui.Scene<glance.Msg>, f: ui.LayoutFinding) -> bool {
     f.rule == .AuditDefect { kind: .ClipViolation } && f.detail.starts_with("image:0: unclipped") && f.rect == picture
 }
 
+fn in_scroll(d: ui.engine.Decl, node: u64) -> bool {
+    let k = d.parent[node]
+    while k != ui.NO_NODE {
+        if d.kind[k.to_u64()] is ui.engine.Kind.Scroll { return true }
+        k = d.parent[k.to_u64()]
+    }
+    false
+}
+
+fn holds(outer: ui.Rect, inner: ui.Rect) -> bool {
+    inner.x >= outer.x - 0.01 && inner.y >= outer.y - 0.01 && inner.x + inner.w <= outer.x + outer.w + 0.01 && inner.y + inner.h <= outer.y + outer.h + 0.01
+}
+
 /// Lint-clean, within the frost budget, and every control whole and inside the window.
-fn check_fits(name: str, s: glance.AppState, w: f32, h: f32) {
-    let p = Probe { s: s.clone() }
-    let scene = show(p, w, h)
+fn check_fits(name: str, s: glance.AppState, w: f32, h: f32) { check_scene(name, show(Probe { s: s.clone() }, w, h), w, h) }
+
+fn check_scene(name: str, scene: ui.Scene<glance.Msg>, w: f32, h: f32) {
     let findings: Vec<ui.LayoutFinding> = []
     for f in ui.lint_layout(scene, ui.LayoutLintConfig { check_text_below_6pt: true }) {
         if !is_cropped_picture(scene, f) { findings.push(f.clone()) }
@@ -143,23 +189,22 @@ fn check_fits(name: str, s: glance.AppState, w: f32, h: f32) {
     let d = scene.slab.v.decl
     let shown = scene.slab.shown
     for i in 0..d.len() {
-        let button = d.kind[i] is ui.engine.Kind.Button
+        // Rows in a scrolling list may run past its end; nothing else may leave the window or be cut.
+        if in_scroll(d, i) { continue }
         let r = shown.presented[i]
-        // Rows in a scrolling list may run past its end; nothing else may leave the window.
-        let scrolls = !ui.engine.is_no_clip(shown.clip[i])
-        if button && !scrolls {
-            let inside = r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w + 0.01 && r.y + r.h <= h + 0.01
-            if !inside { dbg("${name} ${w}x${h}: button ${i} at ${r.x},${r.y} ${r.w}x${r.h}") }
-            assert inside
+        let clip = shown.clip[i]
+        if d.kind[i] is ui.engine.Kind.Button {
+            let whole = holds(ui.Rect { x: 0.0, y: 0.0, w, h }, r) && (ui.engine.is_no_clip(clip) || holds(clip, r))
+            if !whole { dbg("${name} ${w}x${h}: button ${i} at ${r.x},${r.y} ${r.w}x${r.h}") }
+            assert whole
         }
-        // A fixed card or bar must hold what is in it.
+        // A fixed card or bar must hold what is in it. The dock clips instead, which is checked above.
         let parent = d.parent[i]
-        if parent != ui.NO_NODE && !scrolls && r.w > 0.0 {
+        if parent != ui.NO_NODE && r.w > 0.0 {
             let k = parent.to_u64()
             let st = d.styles[d.style[k].to_u64()]
-            if st.frost > 0.0 {
-                let q = shown.presented[k]
-                let held = r.x >= q.x - 0.01 && r.y >= q.y - 0.01 && r.x + r.w <= q.x + q.w + 0.01 && r.y + r.h <= q.y + q.h + 0.01
+            if st.frost > 0.0 && !st.clip_children {
+                let held = holds(shown.presented[k], r)
                 if !held { dbg("${name} ${w}x${h}: child ${i} leaves its card") }
                 assert held
             }
@@ -168,7 +213,7 @@ fn check_fits(name: str, s: glance.AppState, w: f32, h: f32) {
 }
 
 fn check_everywhere(name: str, s: glance.AppState) {
-    let sizes: [(f32, f32); 6] = [(960.0, 640.0), (480.0, 360.0), (819.0, 500.0), (820.0, 360.0), (820.0, 400.0), (1920.0, 1080.0)]
+    let sizes: [(f32, f32); 9] = [(960.0, 640.0), (820.0, 600.0), (480.0, 360.0), (600.0, 420.0), (819.0, 500.0), (820.0, 360.0), (820.0, 400.0), (480.0, 800.0), (1920.0, 1080.0)]
     for size in sizes { check_fits(name, s, size.0, size.1) }
 }
 
@@ -197,11 +242,17 @@ fn clicked(s: glance.AppState, key: ui.Id) -> Vec<str> { clicked_at(s, 960.0, 64
 
 fn typed(s: glance.AppState, key: ui.KeyIn, mods: ui.Mods) -> Vec<str> { sent_by(s, 960.0, 640.0, .Key { key, mods }) }
 
+/// Presses each letter of `letters`, which must all send `want`.
+fn all_send(s: glance.AppState, letters: str, want: Vec<str>) { for ch in letters.chars() { assert char_key(s, ch) == want } }
+
 fn char_key(s: glance.AppState, ch: u32) -> Vec<str> { typed(s, .Char { ch }, ui.Mods {}) }
 
-fn sheet_key(row: str, name: str) -> ui.Id {
-    ui.key("root").child("sheet").child("middle").child("card").child(row).child(name)
-}
+const SHEET: ui.Id = ui.key("root").child("sheet").child("middle").child("card")
+
+fn action_key(name: str) -> ui.Id { SHEET.child("bar").child("actions").child(name) }
+fn head_key(name: str) -> ui.Id { SHEET.child("head").child(name) }
+fn start_key(name: str) -> ui.Id { SHEET.child("head").child("start").child(name) }
+fn tile_key(i: u64, columns: u64) -> ui.Id { SHEET.child("grid").index(i / columns).child("cell_$i").child("photo_$i") }
 
 fn status_key(name: str) -> ui.Id { ui.key("root").child("status").child("card").child("foot").child(name) }
 
@@ -437,8 +488,11 @@ test "the badge holds still while the digits change" {
 fn toast_rect(w: ui.Scene<glance.Msg>) -> (ui.Rect, bool) {
     let below = w.rect_of(ui.key("root").child("toast_layer").child("toast"))
     let in_bar = w.rect_of(TOP.child("said").child("toast"))
-    assert below.is_some() != in_bar.is_some()
-    (below ?? in_bar ?? NOWHERE, in_bar.is_some())
+    let in_sheet = w.rect_of(SHEET.child("head").child("said").child("toast"))
+    let n: u64 = 0
+    for r in [below, in_bar, in_sheet] { if r.is_some() { n += 1 } }
+    assert n == 1
+    (below ?? in_bar ?? in_sheet ?? NOWHERE, in_bar.is_some())
 }
 
 /// Everything a toast may never cover, at `w` x `h`.
@@ -555,11 +609,13 @@ test "Delete stands apart from the other buttons" {
         for confirm in [false, true] {
             s.confirm_delete = confirm
             let scene = show(Probe { s: s.clone() }, size.0, size.1)
-            let .Some(delete) = scene.rect_of(sheet_key("actions", "delete")) else { assert false; return }
-            let .Some(copy) = scene.rect_of(sheet_key("actions", "copy")) else { assert false; return }
-            let .Some(done) = scene.rect_of(sheet_key("actions", "done")) else { assert false; return }
-            // Wider than the gap between the rest, with Done at the far end.
-            assert copy.x - (delete.x + delete.w) >= 12.0 && done.x > copy.x + copy.w
+            let .Some(delete) = scene.rect_of(action_key("delete")) else { assert false; return }
+            let .Some(copy) = scene.rect_of(action_key("copy")) else { assert false; return }
+            let .Some(save) = scene.rect_of(action_key("save")) else { assert false; return }
+            // Wider than the gap between the rest, which end the row.
+            assert copy.x - (delete.x + delete.w) >= 12.0 && save.x > copy.x + copy.w
+            // Done is in the head, and only there.
+            assert scene.rect_of(head_key("done")).is_some() && scene.rect_of(action_key("done")).is_none()
         }
     }
 }
@@ -589,13 +645,32 @@ test "the dock sends its messages at both sizes" {
     assert clicked(s, dock_key("pin")) == [name(.TogglePin)]
 }
 
-test "the last photo opens even without its thumbnail" {
-    let s = with_photo()
-    s.thumb = .None
+test "the gallery opens without a thumbnail, and without any photo" {
     let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
-    for size in sizes { assert clicked_at(s, size.0, size.1, dock_key("thumb")) == [name(.OpenGallery)] }
-    s.last_photo = .None
-    assert clicked(s, dock_key("thumb")).is_empty()
+    for size in sizes {
+        let s = with_photo()
+        s.thumb = .None
+        assert clicked_at(s, size.0, size.1, dock_key("thumb")) == [name(.OpenGallery)]
+        assert clicked_at(live(), size.0, size.1, dock_key("thumb")) == [name(.OpenGallery)]
+    }
+}
+
+test "the dock counts the photos once there are two" {
+    let count = dock_key("thumb").child("corner").child("count")
+    for n in [0u64, 1, 2, 12, 256] {
+        let s = with_gallery(n, 0)
+        s.gallery_open = false
+        for picture in [true, false] {
+            if !picture { s.thumb = .None }
+            let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
+            for size in sizes {
+                check_fits("dock count", s, size.0, size.1)
+                let scene = show(Probe { s: s.clone() }, size.0, size.1)
+                assert scene.rect_of(count).is_some() == (n > 1)
+                if scene.rect_of(count) is .Some(r) { assert holds(scene.rect_of(dock_key("thumb")) ?? NOWHERE, r) }
+            }
+        }
+    }
 }
 
 test "badges undo what they show" {
@@ -649,12 +724,12 @@ test "quick tools set each option, and the chosen half of a pair changes nothing
     let s = live()
     s.popover = .Tools
     assert clicked(s, popover_key("zoom", "1.5×")) == [name(.SetZoom { zoom: 1.5 })]
-    assert clicked(s, popover_key("framing", "Fit")) == [name(.ToggleAspect)]
-    assert clicked(s, popover_key("framing", "Fill")) == [name(.Activity)]
+    assert clicked(s, popover_key("pair", "framing").child("Fit")) == [name(.ToggleAspect)]
+    assert clicked(s, popover_key("pair", "framing").child("Fill")) == [name(.Activity)]
     assert clicked(s, popover_key("ring", "Warm")) == [name(.SetRingLight { light: .Warm })]
     assert clicked(s, popover_key("guide", "Thirds")) == [name(.SetGuide { guide: .Thirds })]
-    assert clicked(s, popover_key("sound", "Muted")) == [name(.ToggleMute)]
-    assert clicked(s, popover_key("sound", "On")) == [name(.Activity)]
+    assert clicked(s, popover_key("pair", "sound").child("Muted")) == [name(.ToggleMute)]
+    assert clicked(s, popover_key("pair", "sound").child("On")) == [name(.Activity)]
     assert clicked_at(s, 480.0, 360.0, popover_key("window", "Pinned")) == [name(.TogglePin)]
 }
 
@@ -674,11 +749,11 @@ test "the preview's buttons send their messages at both sizes" {
     let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
     for size in sizes {
         let (w, h) = size
-        assert clicked_at(s, w, h, sheet_key("actions", "copy")) == [name(.CopyPhoto)]
-        assert clicked_at(s, w, h, sheet_key("actions", "reveal")) == [name(.RevealPhoto)]
-        assert clicked_at(s, w, h, sheet_key("actions", "save")) == [name(.SavePhotoAs)]
-        assert clicked_at(s, w, h, sheet_key("actions", "delete")) == [name(.DeletePhoto)]
-        assert clicked_at(s, w, h, sheet_key("actions", "done")) == [name(.CloseGallery)]
+        assert clicked_at(s, w, h, action_key("copy")) == [name(.CopyPhoto)]
+        assert clicked_at(s, w, h, action_key("reveal")) == [name(.RevealPhoto)]
+        assert clicked_at(s, w, h, action_key("save")) == [name(.SavePhotoAs)]
+        assert clicked_at(s, w, h, action_key("delete")) == [name(.DeletePhoto)]
+        assert clicked_at(s, w, h, head_key("done")) == [name(.CloseGallery)]
     }
 }
 
@@ -704,6 +779,8 @@ test "shortcuts send their messages" {
     assert typed(s, .Space, ui.Mods {}) == [name(.Shutter)]
     assert typed(s, .Enter, ui.Mods {}) == [name(.Shutter)]
     assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]
+    all_send(s, "vV", [name(.OpenGallery)])
+    all_send(s, "dD", [name(.ToggleDockMinimized)])
     assert char_key(s, 'm') == [name(.ToggleMirror)]
     assert char_key(s, 'M') == [name(.ToggleMirror)]
     assert typed(s, .Char { ch: 'M' }, ui.Mods { shift: true }) == [name(.ToggleMirror)]
@@ -742,7 +819,7 @@ test "editing the custom timer types digits instead of shortcuts" {
     let s = live()
     s.popover = .Timer
     s.timer_draft.editing = true
-    assert char_key(s, 'm').is_empty()
+    all_send(s, "mvd", [])
     assert typed(s, .Space, ui.Mods {}).is_empty()
     assert typed(s, .Enter, ui.Mods {}) == [name(.CommitCustomTimer)]
     assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]
@@ -814,4 +891,342 @@ test "sheets take the keyboard" {
     assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]
     assert char_key(s, '?') == [name(.ToggleShortcuts)]
     assert typed(s, .Char { ch: 'c' }, cmd).is_empty()
+}
+
+test "the gallery's keys" {
+    let s = with_gallery(12, 5)
+    let cmd = ui.Mods { cmd: true }
+    for mode in [glance.GalleryViewMode.Viewer, glance.GalleryViewMode.Grid] {
+        s.gallery_mode = mode
+        assert typed(s, .Left, ui.Mods {}) == [name(.GalleryPrev)]
+        assert typed(s, .Right, ui.Mods {}) == [name(.GalleryNext)]
+        let other: glance.GalleryViewMode = if mode is .Grid { .Viewer } else { .Grid }
+        all_send(s, "gG", [name(.SetGalleryMode { mode: other })])
+        all_send(s, "vV", [name(.CloseGallery)])
+        for key in [ui.KeyIn.Space, ui.KeyIn.Enter] { assert typed(s, key, ui.Mods {}) == [name(.CloseGallery)] }
+        assert typed(s, .Escape, ui.Mods {}) == [name(.Escape)]
+        assert typed(s, .Char { ch: 'c' }, cmd) == [name(.CopyPhoto)]
+        assert typed(s, .Char { ch: 's' }, cmd) == [name(.SavePhotoAs)]
+        assert typed(s, .Char { ch: 'q' }, cmd) == [name(.Quit)]
+        // The camera's keys do nothing here.
+        all_send(s, "dmfl3", [])
+    }
+    let none = with_gallery(0, 0)
+    assert char_key(none, 'v') == [name(.CloseGallery)]
+    assert char_key(none, 'g').is_empty()
+}
+
+test "V and D go there and back through the reducer" {
+    let p = Probe { s: with_photo() }
+    let w = show(p, 960.0, 640.0)
+    w.input_with(mut p, .Key { key: .Char { ch: 'd' } }, draw_probe, apply)
+    assert p.s.dock_minimized
+    refresh(mut w, p)
+    w.input_with(mut p, .Key { key: .Char { ch: 'd' } }, draw_probe, apply)
+    assert !p.s.dock_minimized
+    refresh(mut w, p)
+    w.input_with(mut p, .Key { key: .Char { ch: 'v' } }, draw_probe, apply)
+    assert p.s.gallery_open
+    refresh(mut w, p)
+    w.input_with(mut p, .Key { key: .Char { ch: 'v' } }, draw_probe, apply)
+    assert !p.s.gallery_open
+}
+
+// ---- The minimised dock ----
+
+const SIZES: [(f32, f32); 4] = [(960.0, 640.0), (820.0, 600.0), (820.0, 360.0), (480.0, 360.0)]
+
+test "the minimised dock holds only the shutter and the way back" {
+    let s = with_gallery(12, 0)
+    s.gallery_open = false
+    s.dock_minimized = true
+    check_everywhere("minimised", s)
+    for size in SIZES {
+        let (w, h) = size
+        let scene = show(Probe { s: s.clone() }, w, h)
+        let dock = dock_rect(scene)
+        assert dock.w >= 112.0 && dock.w <= 120.0 && (dock.x + dock.w * 0.5 - w * 0.5).abs() < 0.5
+        assert holds(dock, scene.rect_of(dock_key("shutter")) ?? NOWHERE)
+        assert holds(dock, scene.rect_of(dock_key("minimize")) ?? NOWHERE)
+        for gone in ["thumb", "mirror", "timer", "more"] { assert scene.rect_of(dock_key(gone)).is_none() }
+        assert clicked_at(s, w, h, dock_key("shutter")) == [name(.Shutter)]
+        assert clicked_at(s, w, h, dock_key("minimize")) == [name(.ToggleDockMinimized)]
+        // Beside the pill there is only the picture.
+        assert sent_by(s, w, h, .Down { x: dock.x - 20.0, y: dock.y + 20.0 }).is_empty()
+        // The same button, at the end of the whole dock.
+        assert clicked_at(with_photo(), w, h, dock_key("minimize")) == [name(.ToggleDockMinimized)]
+    }
+    s.toast = .Some(glance.Toast { message: "Photo saved", kind: .Success, started_ns: T0 })
+    for size in SIZES { check_toast("minimised", s, size.0, size.1) }
+}
+
+test "the dock is whole on every frame while it opens and closes" {
+    for size in SIZES {
+        let (w, h) = size
+        for counts in [false, true] {
+            let p = Probe { s: if counts { counting() } else { with_photo() } }
+            let scene = ui.Scene.open<glance.Msg>(512, w, h)
+            let sh = ui.FakeShell {}
+            let now: u64 = 16 * glance.NS_PER_MS
+            let _ = scene.step_with(p, mut sh, ui.OutlineText {}, draw_probe)
+            let between: u64 = 0
+            // Closes, turns back half way, closes again and opens.
+            for turn in [(true, 8u64), (false, 5), (true, 60), (false, 100)] {
+                p.s.dock_minimized = turn.0
+                scene.invalidate()
+                for _i in 0..turn.1 {
+                    now += 8 * glance.NS_PER_MS
+                    scene.input_with(mut p, .Tick { now_ns: now }, draw_probe, record)
+                    let _ = scene.step_with(p, mut sh, ui.OutlineText {}, draw_probe)
+                    let dock = dock_rect(scene)
+                    if dock.w > PILL_W + 1.0 && dock.w < Frame.of(ui.Size { w, h }).dock_w - 1.0 { between += 1 }
+                    check_scene("morph at ${dock.w}", scene, w, h)
+                    assert (dock.x + dock.w * 0.5 - w * 0.5).abs() < 0.5
+                    assert holds(dock, scene.rect_of(dock_key("shutter")) ?? NOWHERE)
+                    assert holds(dock, scene.rect_of(dock_key("minimize")) ?? NOWHERE)
+                }
+            }
+            // It really moved, and arrived.
+            assert between > 20
+            assert (dock_rect(scene).w - Frame.of(ui.Size { w, h }).dock_w).abs() < 0.01
+        }
+    }
+}
+
+test "the countdown clears the face and the pill in the minimised dock" {
+    let badge = ui.key("root").child("countdown").child("badge")
+    let s = counting()
+    s.dock_minimized = true
+    check_everywhere("minimised countdown", s)
+    for size in SIZES {
+        let (w, h) = size
+        for zoom in ZOOM_CHIPS {
+            s.zoom = zoom
+            let scene = show(Probe { s: s.clone() }, w, h)
+            let shown = scene.rect_of(badge) ?? NOWHERE
+            assert !overlaps(shown, subject(w, h)) && !overlaps(shown, dock_rect(scene)) && !overlaps(shown, capsule_rect(scene))
+            for part in demo_person(w, h, zoom) { assert !overlaps(shown, part) }
+            // The shutter counts along, below the face.
+            let numeral = scene.rect_of(dock_key("shutter").child("face").child("core").child("numeral")) ?? NOWHERE
+            assert !overlaps(numeral, subject(w, h)) && holds(dock_rect(scene), numeral)
+            assert scene.rect_of(dock_key("shutter").child("arc")).is_some()
+        }
+        assert clicked_at(s, w, h, dock_key("shutter")) == [name(.Shutter)]
+    }
+}
+
+// ---- The gallery ----
+
+test "the gallery fits in every state, and is the only frost" {
+    for n in [0u64, 1, 2, 12, 256] {
+        for index in [0u64, n / 2, n.saturating_sub(1)] {
+            let s = with_gallery(n, index)
+            s.save_dir_display = "~/Documents/A client with a long name/2026/Portraits of everyone"
+            check_everywhere("viewer $n", s)
+            assert frosted(show(Probe { s: s.clone() }, 960.0, 640.0)) == 1
+            s.confirm_delete = true
+            s.gallery_preview = .Some(glance.Thumb { image: 8, width: 576, height: 1024 })
+            check_everywhere("tall, confirming $n", s)
+        }
+    }
+    for n in [1u64, 12] {
+        let s = with_gallery(n, 0)
+        s.gallery_mode = .Grid
+        check_everywhere("grid $n", s)
+        assert frosted(show(Probe { s }, 480.0, 360.0)) == 1
+    }
+}
+
+test "the viewer's buttons send their messages at every size" {
+    let s = with_gallery(12, 5)
+    for size in SIZES {
+        let (w, h) = size
+        assert clicked_at(s, w, h, SHEET.child("stage").child("prev")) == [name(.GalleryPrev)]
+        assert clicked_at(s, w, h, SHEET.child("stage").child("next")) == [name(.GalleryNext)]
+        assert clicked_at(s, w, h, start_key("reveal")) == [name(.RevealSaveFolder)]
+        assert clicked_at(s, w, h, start_key("change")) == [name(.ChooseSaveFolder)]
+        assert clicked_at(s, w, h, head_key("mode")) == [name(.SetGalleryMode { mode: .Grid })]
+        assert clicked_at(s, w, h, head_key("done")) == [name(.CloseGallery)]
+        for confirm in [false, true] {
+            s.confirm_delete = confirm
+            assert clicked_at(s, w, h, action_key("copy")) == [name(.CopyPhoto)]
+            assert clicked_at(s, w, h, action_key("reveal")) == [name(.RevealPhoto)]
+            assert clicked_at(s, w, h, action_key("save")) == [name(.SavePhotoAs)]
+            assert clicked_at(s, w, h, action_key("delete")) == [name(.DeletePhoto)]
+        }
+    }
+}
+
+test "the filmstrip follows the chosen photo, and its ends stop the arrows" {
+    assert strip_start(0, 12, 7) == 0 && strip_start(5, 12, 7) == 2 && strip_start(11, 12, 7) == 5
+    assert strip_start(1, 3, 7) == 0
+    let stage = SHEET.child("stage")
+    for size in SIZES {
+        let (w, h) = size
+        let most: u64 = if w >= 820.0 { 7 } else { 5 }
+        for index in [0u64, 5, 11] {
+            let s = with_gallery(12, index)
+            let scene = show(Probe { s: s.clone() }, w, h)
+            let n: u64 = 0
+            for i in 0..12 { if scene.rect_of(SHEET.child("strip").child("photo_$i")).is_some() { n += 1 } }
+            assert n == most && scene.rect_of(SHEET.child("strip").child("photo_$index")).is_some()
+            assert scene.rect_of(stage.child("prev").child("action")).is_some() == (index > 0)
+            assert scene.rect_of(stage.child("next").child("action")).is_some() == (index < 11)
+        }
+        assert clicked_at(with_gallery(12, 5), w, h, SHEET.child("strip").child("photo_7")) == [name(.SelectGalleryPhoto { index: 7 })]
+        // One photo needs neither.
+        let one = show(Probe { s: with_gallery(1, 0) }, w, h)
+        assert one.rect_of(SHEET.child("strip")).is_none() && one.rect_of(stage.child("prev")).is_none()
+        assert clicked_at(with_gallery(1, 0), w, h, action_key("delete")) == [name(.DeletePhoto)]
+    }
+}
+
+test "the photo keeps its shape, and a smaller texture stands in while it loads" {
+    let image = SHEET.child("stage").child("frame").child("image")
+    for size in SIZES {
+        let s = with_gallery(12, 4)
+        for step in 0..3 {
+            if step == 1 { s.gallery_preview = .None }
+            if step == 2 { s.gallery_thumbs.clear() }
+            let shown = show(Probe { s: s.clone() }, size.0, size.1).rect_of(image)
+            assert shown.is_some() == (step < 2)
+            if shown is .Some(r) { assert (r.w / r.h - 16.0 / 9.0).abs() < 0.02 && r.h > 120.0 }
+        }
+        // The newest is in the dock too.
+        s.gallery_index = 0
+        assert show(Probe { s }, size.0, size.1).rect_of(image).is_some()
+    }
+}
+
+test "a photo in the grid opens in the viewer" {
+    let s = with_gallery(12, 1)
+    s.gallery_mode = .Grid
+    let sizes: [(f32, f32, u64); 4] = [(960.0, 640.0, 4), (820.0, 360.0, 4), (640.0, 480.0, 3), (480.0, 360.0, 2)]
+    for size in sizes {
+        let (w, h, columns) = size
+        let scene = show(Probe { s: s.clone() }, w, h)
+        for i in 0..12 { assert scene.rect_of(tile_key(i, columns)).is_some() }
+        assert clicked_at(s, w, h, tile_key(0, columns)) == [name(.SelectGalleryPhoto { index: 0 })]
+        assert clicked_at(s, w, h, tile_key(columns - 1, columns)) == [name(.SelectGalleryPhoto { index: columns - 1 })]
+        assert clicked_at(s, w, h, head_key("mode")) == [name(.SetGalleryMode { mode: .Viewer })]
+        assert clicked_at(s, w, h, head_key("done")) == [name(.CloseGallery)]
+        assert scene.rect_of(SHEET.child("bar")).is_none()
+    }
+}
+
+test "the grid scrolls to its last photo" {
+    let p = Probe { s: with_gallery(12, 0) }
+    p.s.gallery_mode = .Grid
+    let w = show(p, 480.0, 360.0)
+    let last = tile_key(11, 2)
+    let before = w.rect_of(last) ?? NOWHERE
+    assert before.y > 360.0
+    w.input_with(mut p, .Wheel { x: 240.0, y: 200.0, dy: 5000.0 }, draw_probe, record)
+    refresh(mut w, p)
+    let after = w.rect_of(last) ?? NOWHERE
+    assert holds(w.rect_of(SHEET.child("grid")) ?? NOWHERE, after)
+    p.sent.clear()
+    let (x, y) = (after.x + after.w * 0.5, after.y + after.h * 0.5)
+    w.input_with(mut p, .Down { x, y }, draw_probe, record)
+    w.input_with(mut p, .Up { x, y }, draw_probe, record)
+    assert p.sent == [name(.SelectGalleryPhoto { index: 11 })]
+}
+
+test "an empty gallery offers another folder" {
+    let s = with_gallery(0, 0)
+    let buttons = SHEET.child("empty").child("buttons")
+    for size in SIZES {
+        let (w, h) = size
+        assert gallery_count(s, false) == "Empty"
+        assert clicked_at(s, w, h, buttons.child("change")) == [name(.ChooseSaveFolder)]
+        assert show(Probe { s: s.clone() }, w, h).rect_of(buttons.child("done")).is_none()
+        assert clicked_at(s, w, h, start_key("reveal")) == [name(.RevealSaveFolder)]
+        assert clicked_at(s, w, h, head_key("done")) == [name(.CloseGallery)]
+        assert show(Probe { s: s.clone() }, w, h).rect_of(head_key("mode")).is_none()
+    }
+}
+
+test "the gallery counts its photos" {
+    assert gallery_count(with_gallery(12, 2), false) == "3 of 12"
+    assert gallery_count(with_gallery(12, 2), true) == "12 photos"
+    assert gallery_count(with_gallery(1, 0), true) == "1 photo"
+    // Taken before the folder was listed.
+    assert gallery_count(with_photo(), false) == "1 photo"
+}
+
+test "a toast over a sheet takes the title's place and covers no button" {
+    for message in MESSAGES {
+        for scene_no in 0..4 {
+            let s = with_gallery(if scene_no == 2 { 0 } else { 12 }, 0)
+            if scene_no == 1 { s.gallery_mode = .Grid }
+            s.shortcuts_open = scene_no == 3
+            s.toast = .Some(glance.Toast { message: message.clone(), kind: .Failure, started_ns: T0 })
+            check_everywhere("sheet toast", s)
+            for size in SIZES {
+                let scene = show(Probe { s: s.clone() }, size.0, size.1)
+                let (toast, _) = toast_rect(scene)
+                assert holds(scene.rect_of(SHEET.child("head")) ?? NOWHERE, toast)
+                let end = scene.rect_of(head_key(if scene_no == 3 { "close" } else if scene_no == 2 { "done" } else { "mode" })) ?? NOWHERE
+                assert toast.x + toast.w <= end.x
+            }
+        }
+    }
+}
+
+// ---- Where photos go ----
+
+test "Quick Tools show the folder, and Reset only for another one" {
+    let s = with_photo()
+    s.popover = .Tools
+    for custom in [false, true] {
+        s.custom_save_dir = custom
+        if custom { s.save_dir_display = "~/Documents/A client with a long name/2026/Portraits of everyone we know" }
+        check_everywhere("save folder", s)
+        for size in SIZES {
+            let (w, h) = size
+            let scene = show(Probe { s: s.clone() }, w, h)
+            let card = scene.rect_of(ui.key("root").child("popover").child("anchor").child("card")) ?? NOWHERE
+            assert !overlaps(card, dock_rect(scene)) && !overlaps(card, capsule_rect(scene))
+            assert clicked_at(s, w, h, popover_key("folder", "reveal")) == [name(.RevealSaveFolder)]
+            assert clicked_at(s, w, h, popover_key("folder", "change")) == [name(.ChooseSaveFolder)]
+            assert clicked_at(s, w, h, popover_key("folder", "reset")) == if custom { [name(.ResetSaveFolder)] } else { [] }
+            for message in MESSAGES {
+                s.toast = .Some(glance.Toast { message: message.clone(), kind: .Failure, started_ns: T0 })
+                check_toast("save folder", s, w, h)
+            }
+            s.toast = .None
+        }
+    }
+}
+
+/// What `fit` makes of `value` in `room` points; every letter is 7 wide at 13 points.
+fn fitted(value: str, room: f32, how: Cut) -> str {
+    let v = ui.View.new<glance.Msg>(16, 100.0, 100.0)
+    fit(mut v, value, glance.theme.font(13.0), room, how)
+}
+
+test "long lines lose their middle or end, and paths their first folders" {
+    let path = "~/Pictures/Glance"
+    assert fitted(path, 500.0, .Folders) == path
+    assert fitted(path, 70.0, .Folders) == "…/Glance"
+    assert fitted("~/A/B/C", 44.0, .Folders).ends_with("/B/C")
+    // Not even its name fits, or there is no folder at all.
+    assert fitted(path, 30.0, .Folders).starts_with("…") && fitted("Glance", 30.0, .Folders).starts_with("…")
+    assert fitted("Glance-0001.png", 80.0, .Middle).starts_with("Gl") && fitted("Glance-0001.png", 80.0, .Middle).ends_with("ng")
+    assert fitted("Cámara 摄像头", 60.0, .End).ends_with("…")
+    assert fitted("abc", 0.0, .Middle) == "…"
+}
+
+test "the shortcuts sheet names every key, the version and the folder" {
+    let s = with_photo()
+    s.shortcuts_open = true
+    s.save_dir_display = "~/Documents/A client with a long name/2026/Portraits of everyone we know"
+    check_everywhere("shortcuts", s)
+    for size in SIZES {
+        let scene = show(Probe { s: s.clone() }, size.0, size.1)
+        assert frosted(scene) == 1
+        for i in 0..SHORTCUTS.len() { assert scene.rect_of(SHEET.child("columns").index(i / 8).index(i % 8)).is_some() }
+        assert scene.rect_of(SHEET.child("foot").child("version")).is_some() && scene.rect_of(SHEET.child("foot").child("folder")).is_some()
+        assert clicked_at(s, size.0, size.1, head_key("close")) == [name(.ToggleShortcuts)]
+    }
 }

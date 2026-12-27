@@ -4,10 +4,33 @@ namespace glance.scenes
 /// The moment every scene shows. Frames depend only on this, so renders repeat exactly.
 const NOW_NS: u64 = 100_000_000_000
 
-pub const NAMES: [str; 15] = [
-    "default", "trueview", "timer", "custom_timer", "countdown", "zoomed_countdown", "ringlight",
-    "eyeline", "preview", "shortcuts", "permission", "tools", "tools_toast", "fit", "delete",
+pub const NAMES: [str; 24] = [
+    "default", "trueview", "timer", "custom_timer", "countdown", "zoomed_countdown", "ringlight", "eyeline", "fit"
+    "permission", "shortcuts", "tools", "tools_toast", "tools_save_dir", "dock_photos", "dock_minimized", "dock_minimized_countdown"
+    "preview", "delete", "gallery_viewer", "gallery_grid", "gallery_empty", "gallery_delete", "gallery_toast"
 ]
+
+/// How each photo of the gallery scenes was taken, newest first: the seconds before now, the camera's zoom,
+/// whether it was mirrored, and the shape of the window.
+const ALBUM: [(u64, f32, bool, f32); 12] = [
+    (0, 1.0, true, 1.5), (1, 1.6, true, 1.0), (2, 1.0, false, 1.778), (3, 2.1, true, 1.5), (4, 1.2, false, 0.75), (5, 1.0, true, 1.778)
+    (6, 1.8, false, 1.5), (7, 1.3, true, 1.333), (2, 2.4, true, 1.0), (5, 1.4, false, 1.5), (3, 1.0, true, 0.8), (6, 1.5, true, 1.778)
+]
+
+/// Photo `i` of the gallery scenes, with a made up name, time and place.
+fn album_photo(i: u64) -> glance.CapturedPhoto {
+    let stamp = "2026-12-${27 - i / 5}-${18 - i % 5 * 2}${41 - i}07"
+    glance.CapturedPhoto {
+        path: "/nowhere/$i.png", file_name: "Glance-$stamp.png", width: glance.live.DEMO_W, height: glance.live.DEMO_H
+        size_bytes: 1_240_000 - i * 31_000, timestamp_label: stamp
+    }
+}
+
+fn open_album(mut s: glance.AppState) {
+    for i in 0..ALBUM.len() { s.gallery.push(album_photo(i)) }
+    s.last_photo = .Some(s.gallery[0].clone())
+    s.gallery_open = true
+}
 
 /// The state of scene `name`, without its pictures; `.None` when there is no such scene.
 pub fn state_of(name: str) -> Option<glance.AppState> {
@@ -28,6 +51,16 @@ pub fn state_of(name: str) -> Option<glance.AppState> {
             if name == "zoomed_countdown" { s.zoom = glance.ZOOM_MAX }
             s.countdown = .Some(glance.Countdown.new(3, NOW_NS - 1_250_000_000, 0))
         }
+        "dock_photos" => {
+            open_album(mut s)
+            s.gallery_open = false
+        }
+        "dock_minimized" => { s.dock_minimized = true }
+        "dock_minimized_countdown" => {
+            s.dock_minimized = true
+            s.timer = .Sec3
+            s.countdown = .Some(glance.Countdown.new(3, NOW_NS - 1_250_000_000, 0))
+        }
         "ringlight" => { s.ring_light = .Warm }
         "eyeline" => { s.guide = .EyeLine }
         "fit" => {
@@ -45,6 +78,19 @@ pub fn state_of(name: str) -> Option<glance.AppState> {
         "shortcuts" => { s.shortcuts_open = true }
         "permission" => { s.status = .PermissionDenied }
         "tools" => { s.popover = .Tools }
+        "tools_save_dir" => {
+            s.popover = .Tools
+            s.save_dir_display = "~/Desktop/Portraits"
+            s.custom_save_dir = true
+        }
+        "gallery_empty" => { s.gallery_open = true }
+        "gallery_viewer" | "gallery_grid" | "gallery_delete" | "gallery_toast" => {
+            open_album(mut s)
+            s.gallery_index = 2
+            if name == "gallery_grid" { s.gallery_mode = .Grid }
+            s.confirm_delete = name == "gallery_delete"
+            if name == "gallery_toast" { s.toast = .Some(glance.Toast { message: "Copied to clipboard", kind: .Success, started_ns: NOW_NS }) }
+        }
         "tools_toast" => {
             // Quick Tools opened during a countdown.
             s.timer = .Sec10
@@ -78,8 +124,6 @@ pub fn render(shot: glance.cli.Shot) -> u8 needs { ui.WindowHost, glance.camera.
         std.sys.Stdio.eprintln("Glance: the demo picture could not be uploaded")
         return 1
     }
-    defer { if s.thumb is .Some(t) { sh.release_image(ui.ImageId { raw: t.image }) } }
-
     let w = ui.Scene.new<glance.Msg>(width, height)
     w.prefer(.Instant)
     for _ in 0..shot.frames {
@@ -110,10 +154,30 @@ fn add_pictures(mut s: glance.AppState, mut sh: ui.Window, width: f32, height: f
     let cameras = glance.camera.CameraHost.device_list()
     s.devices = cameras.devices.clone()
     s.active_device = cameras.active.clone()
-    if s.last_photo is .Some(photo) {
+    if !s.gallery.is_empty() {
+        take_album(mut s, mut sh)?
+    } else if s.last_photo is .Some(photo) {
         // Really taken, so that the preview shows what would be saved.
         let shot = glance.camera.CameraHost.capture_png(s.feed_epoch, s.aspect.crop_aspect(width, height))?
         s.last_photo = .Some(glance.CapturedPhoto { width: shot.width, height: shot.height, ..photo.clone() })
-        s.thumb = glance.live.upload_thumb(.None, mut sh)
+        s.thumb = glance.live.upload_shot(.None, glance.PREVIEW_EDGE_PX, mut sh)
+    }
+}
+
+/// Really takes the photos of the gallery, and loads each as large as the app does.
+fn take_album(mut s: glance.AppState, mut sh: ui.Window) needs { ui.WindowHost, glance.camera.CameraHost } fails { glance.camera.CameraError } {
+    for i in 0..s.gallery.len() {
+        let (ago, zoom, mirrored, aspect) = ALBUM[i]
+        glance.camera.CameraHost.set_mirrored(mirrored)
+        let _ = glance.camera.CameraHost.set_zoom(zoom)
+        glance.camera.CameraHost.render_demo_frame(glance.live.DEMO_W, glance.live.DEMO_H, NOW_NS - ago * glance.NS_PER_SEC)?
+        let shot = glance.camera.CameraHost.capture_png(s.feed_epoch, aspect)?
+        s.gallery[i].width = shot.width
+        s.gallery[i].height = shot.height
+        if i == 0 { s.thumb = glance.live.upload_shot(.None, glance.GALLERY_THUMB_EDGE_PX, mut sh) }
+        if i == s.gallery_index { s.gallery_preview = glance.live.upload_shot(.None, glance.PREVIEW_EDGE_PX, mut sh) }
+        if glance.live.upload_shot(.None, glance.GALLERY_THUMB_EDGE_PX, mut sh) is .Some(thumb) {
+            s.gallery_thumbs.push(glance.GalleryThumb { path: s.gallery[i].path.clone(), thumb })
+        }
     }
 }

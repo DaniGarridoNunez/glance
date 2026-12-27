@@ -1,7 +1,7 @@
 /// Glance's state machine: the only code that changes `glance.AppState`.
 ///
 /// Pure. Work for the host is pushed onto `s.effects`; `glance.live` takes it with `take_effects`,
-/// performs it in order and reports back with messages. For the last photo's actions that means:
+/// performs it in order and reports back with messages. For the actions on `s.selected_photo()` that means:
 ///
 /// - `.CopyPhoto`, `.RevealPhoto` and `.SavePhotoAs` show no toast here, because only `glance.live`
 ///   knows whether they worked. It answers with `.ShowToast`, and with nothing when the user cancels
@@ -107,32 +107,72 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
                 close_popover(mut s)
             }
         }
+        .ToggleDockMinimized => {
+            s.dock_minimized = !s.dock_minimized
+            s.last_activity_ns = s.now_ns
+            // A popover hangs from a part of the dock that is gone now.
+            if s.dock_minimized { close_popover(mut s) }
+            haptic(mut s, ui.HAPTIC_ALIGNMENT)
+        }
         .Escape => escape(mut s)
 
-        .OpenGallery => { if s.last_photo.is_some() { open_gallery(mut s) } }
+        .OpenGallery => open_gallery(mut s)
         .CloseGallery => close_gallery(mut s)
-        // Contracts of 0.2.0 that do nothing yet.
-        .ToggleDockMinimized | .SetGalleryMode { .. } | .SelectGalleryPhoto { .. } | .GalleryPrev | .GalleryNext => ()
-        .ChooseSaveFolder | .ResetSaveFolder | .RevealSaveFolder => ()
-        .SaveDirLoaded { .. } | .GalleryLoaded { .. } | .GalleryTexturesUpdated { .. } => ()
+        .SetGalleryMode { mode } => {
+            s.gallery_mode = mode
+            s.confirm_delete = false
+            sync_gallery(mut s)
+        }
+        .SelectGalleryPhoto { index } => {
+            s.confirm_delete = false
+            if index < s.gallery.len() {
+                s.gallery_mode = .Viewer
+                show_photo(mut s, index)
+            }
+        }
+        .GalleryPrev => {
+            s.confirm_delete = false
+            if s.gallery_open && s.gallery_index > 0 { show_photo(mut s, s.gallery_index - 1) }
+        }
+        .GalleryNext => {
+            s.confirm_delete = false
+            if s.gallery_open && s.gallery_index + 1 < s.gallery.len() { show_photo(mut s, s.gallery_index + 1) }
+        }
+
+        .ChooseSaveFolder => {
+            s.confirm_delete = false
+            // Like the save window, it holds everything else up.
+            cancel_countdown(mut s)
+            s.effects.push(.ChooseSaveFolder { current_dir: s.save_dir.clone() })
+        }
+        .ResetSaveFolder => {
+            s.confirm_delete = false
+            cancel_countdown(mut s)
+            s.effects.push(.ResetSaveFolder)
+        }
+        .RevealSaveFolder => {
+            s.confirm_delete = false
+            s.effects.push(.RevealSaveFolder { dir: s.save_dir.clone() })
+        }
+
         .CopyPhoto => {
             s.confirm_delete = false
-            if s.last_photo is .Some(p) { s.effects.push(.CopyPhoto { path: p.path.clone() }) }
+            if s.selected_photo() is .Some(p) { s.effects.push(.CopyPhoto { path: p.path.clone() }) }
         }
         .RevealPhoto => {
             s.confirm_delete = false
-            if s.last_photo is .Some(p) { s.effects.push(.RevealPhoto { path: p.path.clone() }) }
+            if s.selected_photo() is .Some(p) { s.effects.push(.RevealPhoto { path: p.path.clone() }) }
         }
         .SavePhotoAs => {
             s.confirm_delete = false
-            if s.last_photo is .Some(p) {
+            if s.selected_photo() is .Some(p) {
                 // The save window holds everything else up, and a photo then would be a surprise.
                 cancel_countdown(mut s)
                 s.effects.push(.SavePhotoAs { path: p.path.clone(), file_name: p.file_name.clone() })
             }
         }
         .DeletePhoto => {
-            if s.last_photo is .Some(p) {
+            if s.selected_photo() is .Some(p) {
                 if s.confirm_delete { s.effects.push(.DeletePhoto { path: p.path.clone() }) }
                 s.confirm_delete = !s.confirm_delete
             }
@@ -156,18 +196,39 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
             // After a timer nobody has touched anything for a while, and the new photo should be seen.
             s.last_activity_ns = s.now_ns
             toast(mut s, "Saved ${photo.file_name}", .Success)
-            s.last_photo = .Some(move photo)
+            s.last_photo = .Some(photo.clone())
             s.thumb = thumb
+            add_photo(mut s, move photo)
         }
         .PhotoFailed { message } => {
             s.capturing = false
             toast(mut s, move message, .Failure)
         }
-        .PhotoDeleted => {
-            s.last_photo = .None
-            s.thumb = .None
-            close_gallery(mut s)
+        .PhotoDeleted { path, dock_thumb } => {
+            s.thumb = dock_thumb
+            forget_photo(mut s, path)
             info(mut s, "Moved to Trash")
+        }
+        .SaveDirLoaded { dir, default_dir, display, custom } => {
+            // A place in the old folder's list means nothing in the new one's.
+            if dir != s.save_dir { s.gallery_index = 0 }
+            s.save_dir = move dir
+            s.default_save_dir = move default_dir
+            s.save_dir_display = move display
+            s.custom_save_dir = custom
+        }
+        .GalleryLoaded { photos, dock_thumb, preview, thumbs } => {
+            s.gallery = move photos
+            s.last_photo = newest(s)
+            s.thumb = dock_thumb
+            s.gallery_preview = preview
+            s.gallery_thumbs = move thumbs
+            if s.gallery_index >= s.gallery.len() { s.gallery_index = 0 }
+            s.confirm_delete = false
+        }
+        .GalleryTexturesUpdated { preview, thumbs } => {
+            s.gallery_preview = preview
+            s.gallery_thumbs = move thumbs
         }
         .ShowToast { message, kind } => toast(mut s, move message, kind)
 
@@ -408,11 +469,79 @@ fn thaw(mut s: glance.AppState) {
     s.effects.push(.SetFrozen { on: false })
 }
 
+// ---- Gallery ----
+
+/// Opens on the newest photo. Without any it opens too: the folder is chosen there.
+fn open_gallery(mut s: glance.AppState) {
+    cancel_countdown(mut s)
+    close_popover(mut s)
+    s.shortcuts_open = false
+    s.confirm_delete = false
+    if !s.gallery_open || s.gallery_index >= s.gallery.len() { s.gallery_index = 0 }
+    s.gallery_open = true
+    sync_gallery(mut s)
+}
+
+fn close_gallery(mut s: glance.AppState) {
+    s.gallery_open = false
+    s.confirm_delete = false
+    // The HUD was held up until now, and should not vanish together with the gallery.
+    s.last_activity_ns = s.now_ns
+}
+
+fn show_photo(mut s: glance.AppState, index: u64) {
+    s.gallery_index = index
+    sync_gallery(mut s)
+}
+
+/// Asks for the textures of what the gallery shows now.
+fn sync_gallery(mut s: glance.AppState) {
+    let selected_path: Option<str> = if s.selected_photo() is .Some(p) { .Some(p.path.clone()) } else { .None }
+    s.effects.push(.SyncGalleryTextures { selected_path, mode: s.gallery_mode, center_index: s.gallery_index })
+}
+
+fn newest(s: glance.AppState) -> Option<glance.CapturedPhoto> {
+    if s.gallery.is_empty() { .None } else { .Some(s.gallery[0].clone()) }
+}
+
+/// Puts a new photo first. Someone looking at an older one keeps looking at it.
+fn add_photo(mut s: glance.AppState, move photo: glance.CapturedPhoto) {
+    let looking_at: Option<str> = if s.gallery_open && s.gallery_index > 0 && s.selected_photo() is .Some(p) { .Some(p.path.clone()) } else { .None }
+    let list: Vec<glance.CapturedPhoto> = [photo.clone()]
+    for p in s.gallery {
+        if list.len() < glance.MAX_GALLERY_ITEMS.to_u64() && p.path != photo.path { list.push(p.clone()) }
+    }
+    s.gallery = move list
+    s.gallery_index = 0
+    if looking_at is .Some(path) {
+        for i in 0..s.gallery.len() { if s.gallery[i].path == path { s.gallery_index = i } }
+    }
+    if s.gallery_open { sync_gallery(mut s) }
+}
+
+/// Drops the photo at `path`, which is in the Trash now. Someone looking at another one keeps looking at
+/// it; if it was the one selected, the one after it is next.
+fn forget_photo(mut s: glance.AppState, path: str) {
+    for i in 0..s.gallery.len() {
+        if s.gallery[i].path != path { continue }
+        if i < s.gallery_index { s.gallery_index -= 1 }
+        break
+    }
+    s.gallery.retain({ p => p.path != path })
+    if s.gallery_index >= s.gallery.len() { s.gallery_index = s.gallery.len().saturating_sub(1) }
+    s.last_photo = newest(s)
+    s.confirm_delete = false
+    s.gallery_preview = .None
+    sync_gallery(mut s)
+}
+
 // ---- Interface ----
 
-/// Opening anything over the picture ends a countdown: nobody wants a photo of themselves choosing.
+/// Opening anything over the picture ends a countdown: nobody wants a photo of themselves choosing. The
+/// dock grows back, because a popover hangs from it.
 fn open_popover(mut s: glance.AppState, popover: glance.Popover) {
     cancel_countdown(mut s)
+    s.dock_minimized = false
     s.popover = popover
     drop_draft(mut s)
     s.shortcuts_open = false
@@ -421,19 +550,6 @@ fn open_popover(mut s: glance.AppState, popover: glance.Popover) {
 fn close_popover(mut s: glance.AppState) {
     s.popover = .None
     drop_draft(mut s)
-}
-
-fn open_gallery(mut s: glance.AppState) {
-    cancel_countdown(mut s)
-    s.gallery_open = true
-    s.confirm_delete = false
-    s.shortcuts_open = false
-    close_popover(mut s)
-}
-
-fn close_gallery(mut s: glance.AppState) {
-    s.gallery_open = false
-    s.confirm_delete = false
 }
 
 /// Dismisses the one thing in front.

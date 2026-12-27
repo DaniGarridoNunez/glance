@@ -43,10 +43,10 @@ pub const CUSTOM_TIMER_MIN_SECS: u32 = 1
 pub const CUSTOM_TIMER_MAX_SECS: u32 = 60
 pub const CUSTOM_TIMER_DEFAULT_SECS: u32 = 15
 
-/// The longer side, in pixels, of the photo texture shown in the gallery's viewer and the dock.
+/// The longer side, in pixels, of the photo texture shown in the gallery's viewer.
 pub const PREVIEW_EDGE_PX: u32 = 1024
-/// The longer side, in pixels, of a texture in the gallery's grid.
-pub const GALLERY_THUMB_EDGE_PX: u32 = 192
+/// The longer side, in pixels, of a texture in the gallery's grid and filmstrip, and in the dock.
+pub const GALLERY_THUMB_EDGE_PX: u32 = 384
 /// The newest photos of the folder that the gallery lists.
 pub const MAX_GALLERY_ITEMS: u32 = 256
 /// The grid textures kept at a time.
@@ -242,8 +242,7 @@ pub struct CapturedPhoto {
     pub timestamp_label: str
 }
 
-/// A photo's texture. `glance.live` owns it: it calls `Window.release_image` before replacing or
-/// dropping it. Draw it with `ui.ImageId { raw: image }`.
+/// A photo's texture. `glance.live.GalleryCache` owns it, and nothing in `AppState` outlives it. Draw it with `ui.ImageId { raw: image }`.
 @derive(Copy, Eq, Show)
 pub struct Thumb {
     pub image: u32
@@ -509,8 +508,9 @@ pub enum Msg {
     /// The photo is on disk. The live picture stays; the thumbnail opens the gallery.
     PhotoSaved { photo: CapturedPhoto, thumb: Option<Thumb> }
     PhotoFailed { message: str }
-    /// The file is in the Trash and its texture released.
-    PhotoDeleted
+    /// The file at `path` is in the Trash and its textures released, whatever is selected by now.
+    /// `dock_thumb` is the texture of the newest photo left.
+    PhotoDeleted { path: str, dock_thumb: Option<Thumb> }
     /// Where photos go from now on: at the start, and after the folder was chosen or reset.
     SaveDirLoaded { dir: str, default_dir: str, display: str, custom: bool }
     /// The photos in the folder, newest first, with the dock's texture and the gallery's.

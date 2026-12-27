@@ -12,6 +12,46 @@ fn photo() -> glance.CapturedPhoto {
     glance.CapturedPhoto { path: "/p/Glance-1.png", file_name: "Glance-1.png", width: 4, height: 3, size_bytes: 9, timestamp_label: "1" }
 }
 
+/// Photo `n`, of a folder where higher ones are newer.
+fn numbered(n: u64) -> glance.CapturedPhoto {
+    glance.CapturedPhoto { path: "/p/$n.jpg", file_name: "$n.jpg", width: 4, height: 3, size_bytes: 9, timestamp_label: "$n" }
+}
+
+/// The report that `photo` is in the Trash.
+fn gone(photo: glance.CapturedPhoto, dock_thumb: Option<glance.Thumb>) -> glance.Msg { .PhotoDeleted { path: photo.path.clone(), dock_thumb } }
+
+fn thumb(image: u32) -> glance.Thumb { glance.Thumb { image, width: 4, height: 3 } }
+
+/// `live()` with the `count` photos of a folder, newest first: `count`, ..., 2, 1.
+fn with_photos(count: u64) -> glance.AppState {
+    let s = live()
+    let photos: Vec<glance.CapturedPhoto> = []
+    for i in 0..count { photos.push(numbered(count - i)) }
+    let _ = send(mut s, .GalleryLoaded { photos, dock_thumb: if count > 0 { .Some(thumb(1)) } else { .None }, preview: .None, thumbs: [] })
+    s
+}
+
+/// `with_photos(count)` with the gallery open on the photo at `index`.
+fn browsing(count: u64, index: u64) -> glance.AppState {
+    let s = with_photos(count)
+    let _ = send(mut s, .OpenGallery)
+    if index > 0 { let _ = send(mut s, .SelectGalleryPhoto { index }) }
+    s
+}
+
+fn names(s: glance.AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.gallery { out.push(p.file_name.clone()) }
+    out
+}
+
+/// The name of the photo that the actions are about, or "".
+fn selected(s: glance.AppState) -> str { if s.selected_photo() is .Some(p) { p.file_name.clone() } else { "" } }
+
+fn synced(path: str, mode: glance.GalleryViewMode, center_index: u64) -> glance.SideEffect {
+    .SyncGalleryTextures { selected_path: if path.is_empty() { .None } else { .Some(path.clone()) }, mode, center_index }
+}
+
 fn camera(name: str) -> glance.CameraDevice { glance.CameraDevice { id: "id-$name", name: name.clone() } }
 
 /// Sends `msg` and returns only the work it caused.
@@ -571,7 +611,7 @@ test "a disconnect cancels the countdown, the photo and the freeze" {
 
 test "opening anything over the picture ends the countdown without a photo" {
     let msgs: Vec<glance.Msg> = [
-        .OpenGallery, .ToggleShortcuts, .SavePhotoAs, .EditCustomTimer
+        .OpenGallery, .ToggleShortcuts, .SavePhotoAs, .EditCustomTimer, .ChooseSaveFolder, .ResetSaveFolder
         .TogglePopover { popover: .Timer }, .TogglePopover { popover: .Camera }, .TogglePopover { popover: .Tools }
     ]
     for m in move msgs {
@@ -639,10 +679,57 @@ test "Escape dismisses one layer at a time" {
     let _ = send(mut s, .Escape)
     assert !s.confirm_delete && s.gallery_open
     let _ = send(mut s, .Escape)
-    assert !s.gallery_open && s.frozen
+    assert !s.gallery_open && s.frozen && s.last_activity_ns == s.now_ns
     assert send(mut s, .Escape) == [.SetFrozen { on: false }, level()]
     assert !s.frozen
     assert send(mut s, .Escape).is_empty()
+}
+
+test "Escape closes the gallery at once, also from the grid" {
+    let s = browsing(3, 1)
+    let _ = send(mut s, .SetGalleryMode { mode: .Grid })
+    assert send(mut s, .Escape).is_empty()
+    assert !s.gallery_open
+}
+
+test "minimizing the dock closes what hangs from it and forgets a time not set" {
+    let s = live()
+    s.timer = .Custom { secs: 20 }
+    let _ = send(mut s, .EditCustomTimer)
+    let _ = send(mut s, .CustomTimerText { text: "42" })
+    let _ = at(mut s, 2000)
+    assert send(mut s, .ToggleDockMinimized) == [aligned()]
+    assert s.dock_minimized && s.popover == .None && s.last_activity_ns == s.now_ns
+    assert s.timer_draft == glance.TimerDraft { editing: false, text: "20", secs: 20 }
+    assert send(mut s, .ToggleDockMinimized) == [aligned()]
+    assert !s.dock_minimized && s.popover == .None
+}
+
+test "opening a popover brings the whole dock back" {
+    let msgs: Vec<glance.Msg> = [
+        .TogglePopover { popover: .Timer }, .TogglePopover { popover: .Camera }, .TogglePopover { popover: .Tools }
+        .EditCustomTimer, .CustomTimerStep { delta: 1 }
+    ]
+    for m in move msgs {
+        let s = live()
+        let _ = send(mut s, .ToggleDockMinimized)
+        let _ = send(mut s, move m)
+        assert !s.dock_minimized && !(s.popover is .None)
+    }
+}
+
+test "a small dock stays small while photos are taken" {
+    let s = live()
+    let _ = send(mut s, .ToggleDockMinimized)
+    assert send(mut s, .Shutter) == shot()
+    let _ = send(mut s, .PhotoSaved { photo: photo(), thumb: .None })
+    let _ = send(mut s, .OpenGallery)
+    let _ = send(mut s, .CloseGallery)
+    assert s.dock_minimized
+    // Nor does changing it end a countdown.
+    s = counting(.Sec5)
+    let _ = send(mut s, .ToggleDockMinimized)
+    assert s.dock_minimized && s.countdown.is_some()
 }
 
 test "the HUD hides after 2.5 idle seconds and returns on activity" {
@@ -703,8 +790,8 @@ test "a saved photo keeps the camera in view, then opens, acts and is deleted" {
     s.popover = .Tools
     let _ = send(mut s, .OpenGallery)
     assert s.gallery_open && s.popover == .None
-    let _ = send(mut s, .PhotoDeleted)
-    assert s.last_photo.is_none() && s.thumb.is_none() && !s.gallery_open
+    assert send(mut s, gone(photo(), .None)) == [synced("", .Viewer, 0)]
+    assert s.last_photo.is_none() && s.thumb.is_none() && s.gallery.is_empty() && s.gallery_open
     assert toast_text(s) == "Moved to Trash"
 }
 
@@ -714,7 +801,11 @@ test "deleting takes two presses in a row" {
     let _ = send(mut s, .OpenGallery)
     assert send(mut s, .DeletePhoto).is_empty()
     assert s.confirm_delete && s.gallery_open
-    let others: Vec<glance.Msg> = [.CopyPhoto, .RevealPhoto, .SavePhotoAs, .CloseGallery, .OpenGallery, .Escape, .ToggleShortcuts]
+    let others: Vec<glance.Msg> = [
+        .CopyPhoto, .RevealPhoto, .SavePhotoAs, .CloseGallery, .OpenGallery, .Escape, .ToggleShortcuts
+        .GalleryPrev, .GalleryNext, .SelectGalleryPhoto { index: 0 }, .SelectGalleryPhoto { index: 9 }, .SetGalleryMode { mode: .Grid }
+        .ChooseSaveFolder, .ResetSaveFolder, .RevealSaveFolder
+    ]
     for m in move others {
         s.confirm_delete = true
         s.shortcuts_open = false
@@ -747,15 +838,210 @@ test "a failed photo frees the shutter" {
 
 test "photo actions do nothing without a photo" {
     let s = live()
-    let msgs: Vec<glance.Msg> = [.OpenGallery, .CopyPhoto, .RevealPhoto, .SavePhotoAs, .DeletePhoto]
-    for m in move msgs { assert send(mut s, move m).is_empty() }
-    assert !s.gallery_open
+    for open in [false, true] {
+        s.gallery_open = open
+        let msgs: Vec<glance.Msg> = [.CopyPhoto, .RevealPhoto, .SavePhotoAs, .DeletePhoto]
+        for m in move msgs { assert send(mut s, move m).is_empty() }
+        assert !s.confirm_delete
+    }
+}
+
+// ---- Gallery ----
+
+test "the gallery opens on the newest photo, however many there are" {
+    for count in [0u64, 1, 5] {
+        let s = with_photos(count)
+        s.popover = .Tools
+        s.shortcuts_open = true
+        s.confirm_delete = true
+        let path = if count > 0 { "/p/$count.jpg" } else { "" }
+        assert send(mut s, .OpenGallery) == [synced(path, .Viewer, 0)]
+        assert s.gallery_open && s.gallery_index == 0 && s.popover == .None && !s.shortcuts_open && !s.confirm_delete
+    }
+    // Opening it again starts over, but not while it is open.
+    let s = browsing(5, 3)
+    let _ = send(mut s, .OpenGallery)
+    assert s.gallery_index == 3
+    let _ = send(mut s, .CloseGallery)
+    assert !s.gallery_open && s.last_activity_ns == s.now_ns
+    let _ = send(mut s, .OpenGallery)
+    assert s.gallery_index == 0
+}
+
+test "the gallery opens over an edited timer and a countdown" {
+    let s = live()
+    let _ = send(mut s, .EditCustomTimer)
+    let _ = send(mut s, .CustomTimerText { text: "42" })
+    let _ = send(mut s, .OpenGallery)
+    assert s.timer_draft == glance.TimerDraft {}
+    s = counting(.Sec5)
+    assert send(mut s, .OpenGallery) == [aligned(), synced("", .Viewer, 0)]
+    assert s.countdown.is_none() && s.gallery_open && !takes_photo(at(mut s, 9000))
+}
+
+test "the gallery steps through its photos and stops at both ends" {
+    let s = browsing(3, 0)
+    assert send(mut s, .GalleryPrev).is_empty() && s.gallery_index == 0
+    assert send(mut s, .GalleryNext) == [synced("/p/2.jpg", .Viewer, 1)]
+    assert send(mut s, .GalleryNext) == [synced("/p/1.jpg", .Viewer, 2)]
+    assert send(mut s, .GalleryNext).is_empty() && s.gallery_index == 2
+    assert send(mut s, .GalleryPrev) == [synced("/p/2.jpg", .Viewer, 1)]
+    assert selected(s) == "2.jpg"
+    let _ = send(mut s, .CloseGallery)
+    assert send(mut s, .GalleryNext).is_empty() && send(mut s, .GalleryPrev).is_empty() && s.gallery_index == 1
+    let empty = browsing(0, 0)
+    assert send(mut empty, .GalleryNext).is_empty() && send(mut empty, .GalleryPrev).is_empty() && empty.gallery_index == 0
+}
+
+test "a photo in the grid opens in the viewer" {
+    let s = browsing(3, 0)
+    assert send(mut s, .SetGalleryMode { mode: .Grid }) == [synced("/p/3.jpg", .Grid, 0)]
+    assert s.gallery_mode == .Grid
+    assert send(mut s, .SelectGalleryPhoto { index: 3 }).is_empty()
+    assert s.gallery_mode == .Grid && s.gallery_index == 0
+    assert send(mut s, .SelectGalleryPhoto { index: 2 }) == [synced("/p/1.jpg", .Viewer, 2)]
+    assert s.gallery_mode == .Viewer && s.gallery_index == 2
+}
+
+test "the actions are about the selected photo, and the newest once the gallery is closed" {
+    let s = browsing(3, 1)
+    assert send(mut s, .CopyPhoto) == [.CopyPhoto { path: "/p/2.jpg" }]
+    assert send(mut s, .RevealPhoto) == [.RevealPhoto { path: "/p/2.jpg" }]
+    assert send(mut s, .SavePhotoAs) == [.SavePhotoAs { path: "/p/2.jpg", file_name: "2.jpg" }]
+    assert send(mut s, .DeletePhoto).is_empty() && s.confirm_delete
+    assert send(mut s, .DeletePhoto) == [.DeletePhoto { path: "/p/2.jpg" }]
+    assert !s.confirm_delete && s.gallery.len() == 3
+    let _ = send(mut s, .CloseGallery)
+    assert send(mut s, .CopyPhoto) == [.CopyPhoto { path: "/p/3.jpg" }]
+}
+
+test "confirming on one photo never deletes another" {
+    let s = browsing(3, 0)
+    let _ = send(mut s, .DeletePhoto)
+    let _ = send(mut s, .GalleryNext)
+    assert send(mut s, .DeletePhoto).is_empty()
+    assert send(mut s, .DeletePhoto) == [.DeletePhoto { path: "/p/2.jpg" }]
+}
+
+test "a new photo goes first, once" {
+    let s = with_photos(2)
+    assert send(mut s, .PhotoSaved { photo: numbered(3), thumb: .Some(thumb(7)) }).is_empty()
+    assert names(s) == ["3.jpg", "2.jpg", "1.jpg"]
+    assert s.last_photo == .Some(numbered(3)) && s.thumb == .Some(thumb(7)) && toast_text(s) == "Saved 3.jpg"
+    let _ = send(mut s, .PhotoSaved { photo: numbered(2), thumb: .None })
+    assert names(s) == ["2.jpg", "3.jpg", "1.jpg"] && s.last_photo == .Some(numbered(2))
+}
+
+test "the gallery keeps only the newest photos" {
+    let most = glance.MAX_GALLERY_ITEMS.to_u64()
+    let s = with_photos(most)
+    let _ = send(mut s, .PhotoSaved { photo: numbered(most + 1), thumb: .None })
+    assert s.gallery.len() == most
+    assert s.gallery[0] == numbered(most + 1) && s.gallery[most - 1] == numbered(2)
+}
+
+test "a photo that arrives in the open gallery does not move the one looked at" {
+    let s = browsing(3, 1)
+    s.confirm_delete = true
+    assert send(mut s, .PhotoSaved { photo: numbered(4), thumb: .None }) == [synced("/p/2.jpg", .Viewer, 2)]
+    assert selected(s) == "2.jpg" && !s.confirm_delete
+    // On the newest it stays with the newest.
+    s = browsing(3, 0)
+    assert send(mut s, .PhotoSaved { photo: numbered(4), thumb: .None }) == [synced("/p/4.jpg", .Viewer, 0)]
+}
+
+test "deleting selects the next photo, or the last one left" {
+    let s = browsing(4, 1)
+    s.gallery_preview = .Some(thumb(9))
+    s.confirm_delete = true
+    assert send(mut s, gone(numbered(3), .Some(thumb(1)))) == [synced("/p/2.jpg", .Viewer, 1)]
+    assert names(s) == ["4.jpg", "2.jpg", "1.jpg"] && s.gallery_open && !s.confirm_delete
+    assert s.gallery_preview.is_none() && s.thumb == .Some(thumb(1)) && s.last_photo == .Some(numbered(4))
+    assert s.toast is .Some(t) && t.message == "Moved to Trash" && t.kind is .Info
+
+    let _ = send(mut s, .GalleryNext)
+    assert send(mut s, gone(numbered(1), .Some(thumb(1)))) == [synced("/p/2.jpg", .Viewer, 1)]
+    let _ = send(mut s, .GalleryPrev)
+    assert send(mut s, gone(numbered(4), .Some(thumb(2)))) == [synced("/p/2.jpg", .Viewer, 0)]
+    assert s.last_photo == .Some(numbered(2)) && s.thumb == .Some(thumb(2))
+    assert send(mut s, gone(numbered(2), .None)) == [synced("", .Viewer, 0)]
+    assert s.gallery.is_empty() && s.gallery_index == 0 && s.last_photo.is_none() && s.thumb.is_none() && s.gallery_open
+}
+
+test "moving on before the photo is in the Trash deletes that photo and no other" {
+    // Delete twice and an arrow arrive together: the arrow is done first, then the report comes.
+    for forward in [true, false] {
+        let s = browsing(4, 1)
+        let _ = send(mut s, .DeletePhoto)
+        assert send(mut s, .DeletePhoto) == [.DeletePhoto { path: "/p/3.jpg" }]
+        let _ = send(mut s, if forward { .GalleryNext } else { .GalleryPrev })
+        let on = if forward { "2.jpg" } else { "4.jpg" }
+        assert selected(s) == on
+        assert send(mut s, gone(numbered(3), .Some(thumb(1)))) == [synced("/p/$on", .Viewer, if forward { 1 } else { 0 })]
+        assert names(s) == ["4.jpg", "2.jpg", "1.jpg"] && selected(s) == on
+    }
+    // A photo that is not listed takes none with it.
+    let s = browsing(2, 1)
+    let _ = send(mut s, gone(numbered(9), .Some(thumb(1))))
+    assert names(s) == ["2.jpg", "1.jpg"] && selected(s) == "1.jpg"
+}
+
+test "deleting with the gallery closed drops the newest photo" {
+    let s = browsing(3, 2)
+    let _ = send(mut s, .CloseGallery)
+    assert send(mut s, gone(numbered(3), .Some(thumb(2)))) == [synced("/p/2.jpg", .Viewer, 1)]
+    assert names(s) == ["2.jpg", "1.jpg"] && s.last_photo == .Some(numbered(2)) && s.thumb == .Some(thumb(2)) && !s.gallery_open
+}
+
+test "a listed folder replaces the photos and their textures" {
+    let s = browsing(5, 1)
+    s.confirm_delete = true
+    let small = glance.GalleryThumb { path: "/p/8.jpg", thumb: thumb(4) }
+    assert send(mut s, .GalleryLoaded { photos: [numbered(9), numbered(8)], dock_thumb: .Some(thumb(2)), preview: .Some(thumb(3)), thumbs: [small.clone()] }).is_empty()
+    assert names(s) == ["9.jpg", "8.jpg"] && s.last_photo == .Some(numbered(9)) && s.gallery_index == 1 && !s.confirm_delete
+    assert s.thumb == .Some(thumb(2)) && s.gallery_preview == .Some(thumb(3)) && s.gallery_thumbs == [small]
+
+    let _ = send(mut s, .GalleryTexturesUpdated { preview: .Some(thumb(5)), thumbs: [] })
+    assert s.gallery_preview == .Some(thumb(5)) && s.gallery_thumbs.is_empty() && s.thumb == .Some(thumb(2))
+
+    let _ = send(mut s, .GalleryLoaded { photos: [numbered(9)], dock_thumb: .None, preview: .None, thumbs: [] })
+    assert s.gallery_index == 0
+    let _ = send(mut s, .GalleryLoaded { photos: [], dock_thumb: .None, preview: .None, thumbs: [] })
+    assert s.gallery_index == 0 && s.last_photo.is_none() && s.thumb.is_none() && s.gallery_open
+}
+
+// ---- Where photos go ----
+
+test "the folder is chosen, reset and shown, never during a countdown" {
+    let s = counting(.Sec5)
+    s.save_dir = "/Users/ada/Shots"
+    assert send(mut s, .RevealSaveFolder) == [.RevealSaveFolder { dir: "/Users/ada/Shots" }]
+    assert s.countdown.is_some()
+    assert send(mut s, .ChooseSaveFolder) == [aligned(), .ChooseSaveFolder { current_dir: "/Users/ada/Shots" }]
+    assert s.countdown.is_none() && !takes_photo(at(mut s, 9000))
+    assert send(mut s, .ChooseSaveFolder) == [.ChooseSaveFolder { current_dir: "/Users/ada/Shots" }]
+    s = counting(.Sec5)
+    assert send(mut s, .ResetSaveFolder) == [aligned(), .ResetSaveFolder]
+    assert s.countdown.is_none() && !takes_photo(at(mut s, 9000))
+}
+
+test "a new folder is noted, and looked at from its newest photo" {
+    let s = browsing(5, 3)
+    assert send(mut s, .SaveDirLoaded { dir: "/v/Shots", default_dir: "/d", display: "/v/Shots", custom: true }).is_empty()
+    assert s.save_dir == "/v/Shots" && s.default_save_dir == "/d" && s.save_dir_display == "/v/Shots" && s.custom_save_dir
+    assert s.gallery_index == 0
+    // The same folder again keeps the place.
+    let _ = send(mut s, .SelectGalleryPhoto { index: 2 })
+    let _ = send(mut s, .SaveDirLoaded { dir: "/v/Shots", default_dir: "/d", display: "/v/Shots", custom: true })
+    assert s.gallery_index == 2
+    let _ = send(mut s, .SaveDirLoaded { dir: "/d", default_dir: "/d", display: "~/d", custom: false })
+    assert s.save_dir == "/d" && s.save_dir_display == "~/d" && !s.custom_save_dir
 }
 
 // ---- Any sequence ----
 
 fn any_msg(mut random: std.Tape, now_ns: u64) -> glance.Msg {
-    match random.pick(24) {
+    match random.pick(33) {
         0 | 1 | 2 | 3 => .Tick { now_ns: now_ns + random.pick(4_000_000_000) }
         4 => .Shutter
         5 => .SetZoom { zoom: random.int_span(-500, 500).to_f32() / 100.0 }
@@ -770,15 +1056,30 @@ fn any_msg(mut random: std.Tape, now_ns: u64) -> glance.Msg {
         14 => .ToggleFreeze
         15 => .ToggleMute
         16 => .CameraStatusChanged { status: if random.bool() { .Live } else { .Disconnected } }
-        17 => .PhotoSaved { photo: photo(), thumb: .None }
+        17 => .PhotoSaved { photo: numbered(random.pick(6)), thumb: .None }
         18 => .DevicesChanged { devices: [camera("A"), camera("B")], active: if random.bool() { .Some("id-A") } else { .Some("id-gone") } }
-        19 => .FeedUploaded { width: 64, height: 48, epoch: random.pick(9) }
+        // Epochs count from 1: 0 is no picture yet.
+        19 => .FeedUploaded { width: 64, height: 48, epoch: 1 + random.pick(8) }
         20 => .TogglePopover { popover: .Tools }
         21 => .ToggleShortcuts
         22 => .OpenGallery
+        23 => .CloseGallery
+        24 => .GalleryPrev
+        25 | 26 => .GalleryNext
+        27 => .SetGalleryMode { mode: if random.bool() { .Grid } else { .Viewer } }
+        28 => .SelectGalleryPhoto { index: random.pick(8) }
+        29 => .ToggleDockMinimized
+        30 => if random.bool() { .DeletePhoto } else { gone(numbered(random.pick(6)), .None) }
+        31 => {
+            let photos: Vec<glance.CapturedPhoto> = []
+            for n in 0..random.pick(7) { photos.push(numbered(20 + n)) }
+            .GalleryLoaded { photos, dock_thumb: .None, preview: .None, thumbs: [] }
+        }
         _ => .NextCamera
     }
 }
+
+fn path_of(s: glance.AppState) -> Option<str> { if s.selected_photo() is .Some(p) { .Some(p.path.clone()) } else { .None } }
 
 test "no sequence of messages breaks the state" (seed: u64, mut random: std.Tape) {
     let s = live()
@@ -798,6 +1099,14 @@ test "no sequence of messages breaks the state" (seed: u64, mut random: std.Tape
         assert !s.timer_draft.editing || s.popover == .Timer
         assert !s.shortcuts_open || s.popover == .None
         assert !takes_photo(work) || s.capturing
+        assert if s.gallery.is_empty() { s.gallery_index == 0 } else { s.gallery_index < s.gallery.len() }
+        assert s.last_photo == newest(s)
+        assert !s.dock_minimized || s.popover == .None
+        for effect in work {
+            // Whatever is loaded or deleted is what is selected.
+            if effect is .SyncGalleryTextures { selected_path, center_index, .. } { assert selected_path == path_of(s) && center_index == s.gallery_index }
+            if effect is .DeletePhoto { path } { assert path_of(s) == .Some(path.clone()) }
+        }
         if s.muted { assert !work.contains(.PlayShutter) && !work.contains(.PlayTick) }
     }
 }
