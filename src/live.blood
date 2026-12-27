@@ -29,7 +29,7 @@ pub struct Live {
 pub fn Live.new(move s: glance.AppState, demo: bool) -> Live { Live { s, demo } }
 
 /// Opens the window and runs until it closes. Returns the exit status.
-pub fn run(demo: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Trash } {
+pub fn run(demo: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Publisher, glance.storage.Trash } {
     let mode = ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: glance.WINDOW_MIN_W, min_h_pt: glance.WINDOW_MIN_H }
     let sh = ui.Window.open(glance.WINDOW_W, glance.WINDOW_H, "Glance", ui.tokens.Theme.Dark, mode)
     if !sh.is_open() { return 2 }
@@ -244,7 +244,7 @@ fn select_camera(mut l: Live, id: str) needs { glance.camera.CameraHost, ui.Wind
 // ---- Side effects ----
 
 /// Performs the reducer's work in order, including what that work leads to.
-fn perform_all(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Trash } {
+fn perform_all(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Publisher, glance.storage.Trash } {
     while true {
         let work = glance.reducer.take_effects(mut l.s)
         if work.is_empty() { return }
@@ -256,7 +256,7 @@ fn perform_all(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) need
     }
 }
 
-fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Trash } {
+fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Publisher, glance.storage.Trash } {
     match effect {
         .SetMirrored { on } => {
             glance.camera.CameraHost.set_mirrored(on)
@@ -306,7 +306,7 @@ fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui
 
 // ---- Photos ----
 
-fn take_photo(mut l: Live, mut sh: ui.Window, epoch: u64, aspect: f32) needs { ui.WindowHost, glance.camera.CameraHost, std.sys.Fs, std.sys.Env } {
+fn take_photo(mut l: Live, mut sh: ui.Window, epoch: u64, aspect: f32) needs { ui.WindowHost, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Publisher } {
     let shot = try { glance.camera.CameraHost.capture_png(epoch, aspect)? } catch {
         e => { send(mut l, .PhotoFailed { message: e.message() }); return }
     }

@@ -73,6 +73,13 @@ static int g_failures;
     dispatch_sync(_sessionQueue, work);
 }
 
+// Keeps _sessionQueue busy until the semaphore is signalled.
+- (dispatch_semaphore_t)blockSessionQueue {
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+    dispatch_async(_sessionQueue, ^{ dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER); });
+    return gate;
+}
+
 - (void)onCaptureQueue:(dispatch_block_t)work {
     dispatch_sync(_captureQueue, work);
 }
@@ -363,6 +370,67 @@ static void test_a_fresh_frame_after_an_interruption_can_be_captured(void) {
     }
 }
 
+static void test_an_interruption_counts_before_the_session_queue_hears_of_it(void) {
+    for (int frozen = 0; frozen < 2; frozen++) {
+        GlanceCamera *camera = [[GlanceCamera alloc] init];
+        ScriptedSession *session = [[ScriptedSession alloc] init];
+        session->running = true;
+        uint64_t run = [camera runWith:session];
+        uint64_t before = camera.feedEpoch;
+        CHECK([camera setFrozen:frozen] == GLANCE_CAM_OK);
+        CHECK(capture(camera, before) == GLANCE_CAM_OK);
+        (void)camera.drainWake;
+
+        dispatch_semaphore_t gate = [camera blockSessionQueue];
+        post(AVCaptureSessionWasInterruptedNotification, session);
+        CHECK(capture(camera, before) != GLANCE_CAM_OK);
+        CHECK(capture(camera, camera.feedEpoch) != GLANCE_CAM_OK);
+        CHECK(camera.state == GLANCE_CAM_SESSION_STARTING && !camera.hasPicture && !camera.isFrozen);
+        CHECK(camera.feedEpoch > before);
+        CHECK(camera.drainWake == GLANCE_CAM_EVENT_SESSION);
+        // Nor does a frame that was on its way bring it back.
+        [camera deliverForEpoch:run];
+        CHECK(!camera.hasPicture);
+        dispatch_semaphore_signal(gate);
+
+        end_interruption(camera, session, AVCaptureSessionInterruptionEndedNotification);
+        CHECK(capture(camera, camera.feedEpoch) != GLANCE_CAM_OK);
+        [camera deliverForEpoch:run];
+        CHECK(camera.state == GLANCE_CAM_SESSION_RUNNING);
+        CHECK(capture(camera, camera.look->epoch) == GLANCE_CAM_OK);
+        CHECK(capture(camera, before) == GLANCE_CAM_ERR_STALE);
+        [camera teardown];
+    }
+}
+
+static void test_an_old_resume_does_not_undo_a_newer_interruption(void) {
+    for (NSNotificationName news in @[ AVCaptureSessionInterruptionEndedNotification, AVCaptureSessionDidStartRunningNotification ]) {
+        GlanceCamera *camera = [[GlanceCamera alloc] init];
+        ScriptedSession *session = [[ScriptedSession alloc] init];
+        uint64_t run = [camera runWith:session];
+
+        // All three arrive before the session queue gets to any.
+        dispatch_semaphore_t gate = [camera blockSessionQueue];
+        post(AVCaptureSessionWasInterruptedNotification, session);
+        post(news, session);
+        post(AVCaptureSessionWasInterruptedNotification, session);
+        dispatch_semaphore_signal(gate);
+        [camera onSessionQueue:^{}];
+        [camera onCaptureQueue:^{}];
+        CHECK(!session->running);
+        [camera deliverForEpoch:run];
+        CHECK(camera.state == GLANCE_CAM_SESSION_STARTING && !camera.hasPicture);
+        CHECK(capture(camera, camera.feedEpoch) != GLANCE_CAM_OK);
+
+        // The end of the newer one does count.
+        end_interruption(camera, session, news);
+        CHECK(session->running);
+        [camera deliverForEpoch:run];
+        CHECK(camera.state == GLANCE_CAM_SESSION_RUNNING && capture(camera, camera.look->epoch) == GLANCE_CAM_OK);
+        [camera teardown];
+    }
+}
+
 static void test_turning_the_demo_on_stops_the_hardware(void) {
     GlanceCamera *camera = [[GlanceCamera alloc] init];
     ScriptedSession *session = [[ScriptedSession alloc] init];
@@ -476,6 +544,27 @@ static void test_coming_back_from_settings_reports_a_new_answer(void) {
     [camera teardown];
 }
 
+static int32_t publish(NSString *from, NSString *to) {
+    NSData *source = [from dataUsingEncoding:NSUTF8StringEncoding], *target = [to dataUsingEncoding:NSUTF8StringEncoding];
+    return glance_cam_publish_exclusive(source.bytes, source.length, target.bytes, target.length);
+}
+
+static void test_publishing_never_replaces_a_file(void) {
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString *a = [dir stringByAppendingPathComponent:@"a"], *b = [dir stringByAppendingPathComponent:@"b"];
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL]);
+    CHECK([@"one" writeToFile:a atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    CHECK(publish(a, b) == 0);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:a]);
+    CHECK([@"two" writeToFile:a atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    CHECK(publish(a, b) == EEXIST);
+    CHECK([[NSString stringWithContentsOfFile:a encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"two"]);
+    CHECK([[NSString stringWithContentsOfFile:b encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"one"]);
+    CHECK(publish([dir stringByAppendingPathComponent:@"none"], [dir stringByAppendingPathComponent:@"c"]) == ENOENT);
+    CHECK(publish(@"", b) == EINVAL && glance_cam_publish_exclusive(NULL, 0, NULL, 0) == EINVAL);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:dir error:NULL]);
+}
+
 int main(void) {
     void (*const tests[])(void) = {
         test_a_throwing_configuration_is_committed,
@@ -489,11 +578,14 @@ int main(void) {
         test_an_interrupted_camera_cannot_be_captured,
         test_an_interruption_drops_a_frozen_picture,
         test_a_fresh_frame_after_an_interruption_can_be_captured,
+        test_an_interruption_counts_before_the_session_queue_hears_of_it,
+        test_an_old_resume_does_not_undo_a_newer_interruption,
         test_turning_the_demo_on_stops_the_hardware,
         test_the_hardware_stops_however_fast_the_demo_changes,
         test_the_hardware_stops_when_the_demo_switches_cameras_at_once,
         test_ids_names_and_the_active_camera_come_from_one_list,
         test_coming_back_from_settings_reports_a_new_answer,
+        test_publishing_never_replaces_a_file,
     };
     const size_t count = sizeof tests / sizeof *tests;
     for (size_t i = 0; i < count; i++) {

@@ -240,6 +240,8 @@ fn press_shutter(mut s: glance.AppState) {
         capture(mut s)
         return
     }
+    // Such as "Timer: 3s", which could cover the face until the photo is taken.
+    s.toast = .None
     // The first second is announced here, so `tick` starts from the one after.
     s.countdown = .Some(glance.Countdown { last_tick_sec: secs.to_u64(), ..glance.Countdown.new(secs, s.now_ns, s.feed_epoch) })
     if secs.to_u64() <= TICKING_SECS { announce_second(mut s) } else { haptic(mut s, ui.HAPTIC_ALIGNMENT) }
@@ -253,14 +255,16 @@ fn capture(mut s: glance.AppState) {
     s.effects.push(.CapturePhoto { epoch: s.feed_epoch, aspect: s.aspect, view_w: s.view_w, view_h: s.view_h })
 }
 
-/// Takes back a photo that has not been taken yet, with its flash and sound.
+/// Takes back a photo that has not been taken yet, with its flash, sound and haptic.
 fn uncapture(mut s: glance.AppState) {
     s.capturing = false
     let kept: Vec<glance.SideEffect> = []
     let dropped = false
     for effect in std.mem.take(mut s.effects) {
         if effect is .CapturePhoto { dropped = true }
-        if !(effect is .CapturePhoto | .PlayShutter) { kept.push(effect.clone()) }
+        // Only `capture` asks for the generic haptic.
+        let of_photo = effect is .CapturePhoto | .PlayShutter || effect is .Haptic(kind) && kind == ui.HAPTIC_GENERIC
+        if !of_photo { kept.push(effect.clone()) }
     }
     s.effects = move kept
     if dropped { s.flash_started_ns = .None }

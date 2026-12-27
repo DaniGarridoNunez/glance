@@ -32,7 +32,7 @@ test "file names count up from 2" {
 }
 
 test "saving makes the folder and describes the photo" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Publisher.Links } {
         let p = save_photo_png(DIR, "X", png(), 4, 3)?
         assert p == glance.CapturedPhoto {
             path: "$DIR/Glance-X.png", file_name: "Glance-X.png", width: 4, height: 3, size_bytes: 11, timestamp_label: "X"
@@ -43,7 +43,7 @@ test "saving makes the folder and describes the photo" {
 }
 
 test "photos in the same second keep their own files" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Publisher.Links } {
         for want in ["Glance-X.png", "Glance-X-2.png", "Glance-X-3.png"] {
             let bytes = std.bytes.of_str(want)
             assert save_photo_png(DIR, "X", bytes, 1, 1)?.file_name == want
@@ -54,7 +54,7 @@ test "photos in the same second keep their own files" {
 }
 
 test "running out of names fails instead of replacing a photo" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Publisher.Links } {
         std.sys.Fs.make_dir_all(DIR)?
         for i in 0u64..MAX_NAME_TRIES { std.sys.Fs.write("$DIR/${format_filename("X", i)}", [1])? }
         let kind: Option<std.sys.IoKind> = try { let _ = save_photo_png(DIR, "X", png(), 1, 1)?; .None } catch { e => .Some(e.kind) }
@@ -63,19 +63,13 @@ test "running out of names fails instead of replacing a photo" {
     }
 }
 
-/// Another Glance that takes each second's first two names at the worst moment: after any look at what
-/// is there, and just before this one names its file.
-layer RivalFs: std.sys.Fs needs { std.sys.Fs } {
-    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+/// Another Glance that takes each second's first two names at the worst moment: just before this one
+/// names its file.
+layer Rival: Publisher needs { Publisher, std.sys.Fs } {
+    fn publish(from: str, to: str) -> bool fails { std.sys.IoError } {
         rival_saves()?
-        std.sys.Fs.link_os(from, to)?
+        Publisher.publish(from, to)?
     }
-    fn exists(path: str) -> bool fails { std.sys.IoError } {
-        let found = std.sys.Fs.exists(path)?
-        rival_saves()?
-        found
-    }
-    ..
 }
 
 fn rival_saves() needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -83,7 +77,7 @@ fn rival_saves() needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "two Glances saving in the same second never overwrite each other" {
-    provide { std.sys.MemFs, RivalFs } {
+    provide { std.sys.MemFs, Publisher.Links, Rival } {
         let p = save_photo_png(DIR, "X", png(), 1, 1)?
         assert p.file_name == "Glance-X-3.png"
         assert std.sys.Fs.read(p.path)? == png()
@@ -98,7 +92,7 @@ layer FullFs: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "a photo that can't be written leaves nothing behind" {
-    provide { std.sys.MemFs, FullFs } {
+    provide { std.sys.MemFs, FullFs, Publisher.Links } {
         let kind: Option<std.sys.IoKind> = try { let _ = save_photo_png(DIR, "X", png(), 1, 1)?; .None } catch { e => .Some(e.kind) }
         assert kind == .Some(.Other { code: std.os.ENOSPC })
         assert std.sys.Fs.list(DIR)?.is_empty()
@@ -125,7 +119,7 @@ fn assert_all_hidden() needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "a photo gets its name only once it is whole" {
-    provide { std.sys.MemFs, WatchedFs } {
+    provide { std.sys.MemFs, WatchedFs, Publisher.Links } {
         let p = save_photo_png(DIR, "X", png(), 1, 1)?
         let files = std.sys.Fs.list(DIR)?
         assert files.len() == 1 && files[0].name == "Glance-X.png"
@@ -134,31 +128,23 @@ test "a photo gets its name only once it is whole" {
 }
 
 /// A disk that refuses to name the finished file, with `CODE`.
-layer LinklessFs(code: i32): std.sys.Fs needs { std.sys.Fs } {
-    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(code, to.display_safe()) }
-    ..
+layer Refusing(code: i32): Publisher {
+    fn publish(_from: str, to: str) -> bool fails { std.sys.IoError } { fail std.sys.io_of(code, to) }
 }
 
 test "a photo that can't be named leaves nothing behind" {
-    provide { std.sys.MemFs, LinklessFs(std.os.EACCES) } {
-        let kind: Option<std.sys.IoKind> = try { let _ = save_photo_png(DIR, "X", png(), 1, 1)?; .None } catch { e => .Some(e.kind) }
-        assert kind == .Some(.Denied)
-        assert std.sys.Fs.list(DIR)?.is_empty()
-    }
-}
-
-test "a disk without hard links still keeps every photo" {
-    provide { std.sys.MemFs, LinklessFs(std.os.ENOTSUP) } {
-        for want in ["Glance-X.png", "Glance-X-2.png"] {
-            assert save_photo_png(DIR, "X", std.bytes.of_str(want), 1, 1)?.file_name == want
-            assert std.sys.Fs.read_text("$DIR/$want")? == want
+    // ENOTSUP is a disk that can't name a file in one step: no photo rather than half of one.
+    for code in [std.os.EACCES, std.os.ENOTSUP] {
+        provide { std.sys.MemFs, Refusing(code) } {
+            let kind: Option<std.sys.IoKind> = try { let _ = save_photo_png(DIR, "X", png(), 1, 1)?; .None } catch { e => .Some(e.kind) }
+            assert kind == .Some(std.sys.io_of(code, "").kind)
+            assert std.sys.Fs.list(DIR)?.is_empty()
         }
-        assert std.sys.Fs.list(DIR)?.len() == 2
     }
 }
 
 test "a leftover of a Glance that was cut short is no obstacle" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Publisher.Links } {
         std.sys.Fs.make_dir_all(DIR)?
         // MemFs always gives the same seed, so this is the first name tried.
         std.sys.Fs.write("$DIR/${HIDDEN_PREFIX}0-0-0", [1])?
@@ -169,15 +155,46 @@ test "a leftover of a Glance that was cut short is no obstacle" {
     }
 }
 
-test "the Mac's own disk names photos in one step too" {
-    provide { std.sys.Host } {
-        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "glance-test-${std.sys.Fs.temp_seed("").1}")
+/// A new folder on the Mac's own disk.
+fn real_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "glance-test-${std.sys.Fs.temp_seed("").1}")
+}
+
+test "the Mac's own disk names photos in one step and counts up when a name is taken" {
+    provide { std.sys.Host, glance.camera.CameraSys, Publisher.Disk } {
+        let dir = real_dir()
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         for want in ["Glance-X.png", "Glance-X-2.png", "Glance-X-3.png"] {
             let p = save_photo_png(dir, "X", std.bytes.of_str(want), 1, 1)?
-            assert p.file_name == want && std.sys.Fs.read_text(p.path)? == want
+            assert p.file_name == want
+        }
+        // Each still holds its own, and no hidden file is left.
+        for want in ["Glance-X.png", "Glance-X-2.png", "Glance-X-3.png"] {
+            assert std.sys.Fs.read_text(std.path.join(dir, want))? == want
         }
         assert std.sys.Fs.list(dir)?.len() == 3
+    }
+}
+
+test "publishing moves a file, never replaces one and reports what is wrong" {
+    provide { std.sys.Host, glance.camera.CameraSys, Publisher.Disk } {
+        let dir = real_dir()
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.make_dir_all(dir)?
+        let from = std.path.join(dir, "from")
+        let to = std.path.join(dir, "to é")
+        std.sys.Fs.write(from, [1])?
+        assert Publisher.publish(from, to)?
+        assert !std.sys.Fs.exists(from)? && std.sys.Fs.read(to)? == [1]
+
+        std.sys.Fs.write(from, [2])?
+        assert !Publisher.publish(from, to)?
+        assert std.sys.Fs.read(from)? == [2] && std.sys.Fs.read(to)? == [1]
+
+        for path in ["$dir/nothing", ""] {
+            let kind: Option<std.sys.IoKind> = try { let _ = Publisher.publish(path, "$dir/new")?; .None } catch { e => .Some(e.kind) }
+            assert kind == .Some(if path == "" { .Invalid } else { .NotFound })
+        }
     }
 }
 
@@ -191,7 +208,7 @@ test "the Mac's Trash refuses what is not there" {
 }
 
 test "deleting moves the file to the Trash and reports a missing one" {
-    provide { std.sys.MemFs, Trash.Folder } {
+    provide { std.sys.MemFs, Publisher.Links, Trash.Folder } {
         let p = save_photo_png(DIR, "X", png(), 1, 1)?
         delete_photo(p.path)?
         assert !std.sys.Fs.exists(p.path)?
@@ -202,7 +219,7 @@ test "deleting moves the file to the Trash and reports a missing one" {
 }
 
 test "copying puts the PNG on the clipboard" {
-    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, Publisher.Links, ui.desktop.Host.Memory } {
         let p = save_photo_png(DIR, "X", png(), 1, 1)?
         copy_photo_to_clipboard(p.path)?
         assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history() == [png()]
@@ -211,7 +228,7 @@ test "copying puts the PNG on the clipboard" {
 }
 
 test "copying a missing photo leaves the clipboard alone" {
-    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, Publisher.Links, ui.desktop.Host.Memory } {
         let failed = try { copy_photo_to_clipboard("$DIR/gone.png")?; false } catch {
             std.sys.IoError { .. } => true
             _ => ?
@@ -229,7 +246,7 @@ test "revealing passes the path to the desktop" {
 }
 
 test "saving as copies to the chosen path and keeps the original" {
-    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, Publisher.Links, ui.desktop.Host.Memory } {
         let p = save_photo_png(DIR, "X", png(), 1, 1)?
         std.sys.Fs.make_dir_all("/Users/ada/Desktop")?
         ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/ada/Desktop/me.png"))
@@ -246,7 +263,7 @@ test "saving as copies to the chosen path and keeps the original" {
 }
 
 test "cancelling save as writes nothing" {
-    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, Publisher.Links, ui.desktop.Host.Memory } {
         let p = save_photo_png(DIR, "X", png(), 1, 1)?
         ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
         assert save_photo_as(p.path, p.file_name, DIR)? == .None

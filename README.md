@@ -4,24 +4,16 @@ A minimalist camera and mirror for the Mac. Open it, check how you look, take a 
 app written in Blood, drawn with Metal, with a small Objective-C bridge to
 AVFoundation.
 
-## Build and open
+## Install
 
-You need macOS 15 or newer, the Xcode Command Line Tools and Blood 0.0.25.
+Open `Glance.dmg`, drag Glance to Applications and open it. macOS asks for the camera the first time.
+You need macOS 15 or newer on a Mac with Apple silicon.
 
-```sh
-./scripts/bundle_mac.sh && open dist/Glance.app
-```
+## Privacy
 
-macOS asks for the camera the first time. Open the app bundle rather than the bare binary: only the
-bundle may ask.
-
-To try it without a camera or any permission, with a synthetic picture:
-
-```sh
-open dist/Glance.app --args --demo
-```
-
-The app is signed for your own Mac only. macOS may ask for the camera again after a rebuild.
+Everything stays on your Mac. Glance makes no network connections and has no account, telemetry or
+analytics. The picture is saved only when you take a photo, and the camera is off when Glance is closed.
+See [SECURITY.md](SECURITY.md).
 
 ## What it does
 
@@ -63,16 +55,25 @@ The app is signed for your own Mac only. macOS may ask for the camera again afte
 
 Holding a key down acts once, except for + and −, which go on zooming.
 
-## Development
+## Build from source
+
+You need macOS 15 or newer, the Xcode Command Line Tools and Blood 0.0.25.
 
 ```sh
-blood check
-blood lint
-blood test
-./scripts/test_native.sh
+./scripts/bundle_mac.sh && open dist/Glance.app
 ```
 
-The last one tests the camera bridge against a scripted capture session. No test touches the camera.
+Open the app bundle rather than the bare binary: only the bundle may ask for the camera. With an "Apple
+Development" certificate on your Mac, macOS remembers the camera permission between builds. Without one
+the app is signed ad hoc, which works too, but macOS may ask again after a rebuild.
+
+To try it without a camera or any permission, with a synthetic picture:
+
+```sh
+open dist/Glance.app --args --demo
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the tests and what a pull request needs.
 
 To look at the interface without opening a window, draw a scene to a PNG:
 
@@ -92,3 +93,26 @@ Scenes: `default`, `trueview`, `timer`, `custom_timer`, `countdown`, `zoomed_cou
 | `src/camera.blood`, `native/` | The camera |
 | `src/storage.blood` | Photo files, the Trash, clipboard and Finder |
 | `src/scenes.blood`, `src/cli.blood` | Off-screen renders and the command line |
+
+## Make a release
+
+This makes `dist/Glance.dmg`, signed and notarized so that any Mac opens it. It needs a paid Apple
+developer account with a "Developer ID Application" certificate, and [uv](https://docs.astral.sh/uv),
+which fetches the tool that lays out the disk image. Store your notary credentials once, under any name:
+
+```sh
+xcrun notarytool store-credentials <profile>
+```
+
+Then, with everything committed:
+
+```sh
+NOTARY_PROFILE=<profile> ./scripts/release.sh
+```
+
+`SIGN=<name>` picks another certificate.
+
+## License
+
+[MIT](LICENSE). Blood and what it includes have licenses of their own, which the app carries in
+`Contents/Resources/Licenses`.

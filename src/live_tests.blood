@@ -36,7 +36,7 @@ test "the demo starts live, with its cameras and a picture" {
 }
 
 test "photos are saved, share one texture and are deleted" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()
@@ -73,7 +73,7 @@ test "photos are saved, share one texture and are deleted" {
 }
 
 test "deleting a photo that is already gone still clears it" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()
@@ -91,7 +91,7 @@ test "deleting a photo that is already gone still clears it" {
 }
 
 test "a photo that can't be taken or saved says so and frees the shutter" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
@@ -149,7 +149,7 @@ test "choosing a camera after an error starts it" {
 }
 
 test "a freeze the camera refuses is taken back" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
@@ -162,7 +162,7 @@ test "a freeze the camera refuses is taken back" {
 }
 
 test "mirroring a frozen picture shows at once" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
@@ -226,7 +226,7 @@ fn nearly_due(mut l: Live) needs { ui.WindowHost } {
 }
 
 test "a camera unplugged as the countdown ends takes no photo" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()
@@ -266,7 +266,7 @@ fn blink() needs { glance.camera.CameraFake } {
 }
 
 test "a camera that went and came back between two turns ends the countdown without a photo" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()
@@ -293,7 +293,7 @@ test "a camera that went and came back between two turns ends the countdown with
 }
 
 test "a freeze ends with the camera that was frozen, also when it is back at once" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
@@ -310,7 +310,7 @@ test "a freeze ends with the camera that was frozen, also when it is back at onc
 }
 
 test "after switching cameras the shutter waits for the new camera's first frame" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()
@@ -343,7 +343,7 @@ test "after switching cameras the shutter waits for the new camera's first frame
 }
 
 test "cameras that swap places are still chosen by id" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
@@ -370,7 +370,7 @@ test "cameras that swap places are still chosen by id" {
 }
 
 test "a photo holds what the window shows" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()
@@ -394,7 +394,7 @@ test "a photo holds what the window shows" {
 }
 
 test "a photo keeps the framing of the moment Space was pressed" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()
@@ -428,7 +428,7 @@ test "a photo keeps the framing of the moment Space was pressed" {
 // ---- Permission ----
 
 test "Retry starts the camera once it is allowed" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
@@ -478,7 +478,7 @@ test "a held key acts once, and only zooming and typing a time go on" {
 }
 
 test "holding a key down reaches the app as one press" {
-    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Publisher.Links, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
         let sh = surface()
         defer sh.close()

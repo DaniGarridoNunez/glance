@@ -85,6 +85,16 @@ test "every preset counts its own length and then shoots once" {
     }
 }
 
+test "a countdown starts without a toast over the face" {
+    for p in [glance.TimerPreset.Custom { secs: 1 }, .Sec3, .Sec10] {
+        let s = live()
+        let _ = send(mut s, .SetTimer { preset: p })
+        assert s.toast.is_some()
+        let _ = send(mut s, .Shutter)
+        assert s.countdown.is_some() && s.toast.is_none()
+    }
+}
+
 test "turning the timer off" {
     let s = live()
     s.timer = .Sec5
@@ -440,19 +450,35 @@ fn due() -> glance.AppState {
     s
 }
 
-test "a disconnect takes back a photo that is waiting, with its sound and flash" {
+fn feels_photo(work: Vec<glance.SideEffect>) -> bool { work.contains(.Haptic { kind: ui.HAPTIC_GENERIC }) }
+
+test "a disconnect takes back a photo that is waiting, with its sound, flash and haptic" {
     let gone: Vec<glance.CameraStatus> = [.Disconnected, .NoCamera, .Starting, .PermissionDenied, .Error { message: "Busy" }]
     for status in gone {
         let s = due()
         update(mut s, .CameraStatusChanged { status: status.clone() })
         let work = take_effects(mut s)
-        assert !takes_photo(work) && !work.contains(.PlayShutter)
+        assert !takes_photo(work) && !work.contains(.PlayShutter) && !feels_photo(work)
         assert !s.capturing && s.flash_started_ns.is_none()
     }
     // The same status again is no reason to lose it.
     let s = due()
     update(mut s, .CameraStatusChanged { status: .Live })
-    assert takes_photo(take_effects(mut s))
+    let work = take_effects(mut s)
+    assert takes_photo(work) && feels_photo(work)
+}
+
+test "a camera that comes and goes within one turn leaves no trace of a photo" {
+    let s = live()
+    let _ = take_effects(mut s)
+    update(mut s, .CameraStatusChanged { status: .Disconnected })
+    update(mut s, .CameraStatusChanged { status: .Live })
+    update(mut s, frame(EPOCH + 1))
+    update(mut s, .Shutter)
+    assert feels_photo(s.effects)
+    update(mut s, .CameraStatusChanged { status: .Disconnected })
+    assert take_effects(mut s).is_empty()
+    assert !s.capturing && s.flash_started_ns.is_none()
 }
 
 fn frame(epoch: u64) -> glance.Msg { .FeedUploaded { width: 640, height: 480, epoch } }
@@ -477,7 +503,7 @@ test "a picture from another epoch takes back a waiting photo and a freeze" {
     let s = due()
     update(mut s, frame(EPOCH + 1))
     let work = take_effects(mut s)
-    assert !takes_photo(work) && !work.contains(.PlayShutter)
+    assert !takes_photo(work) && !work.contains(.PlayShutter) && !feels_photo(work)
     assert !s.capturing && s.flash_started_ns.is_none() && s.feed_epoch == EPOCH + 1
 
     s = live()

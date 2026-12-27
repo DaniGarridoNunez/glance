@@ -196,6 +196,10 @@ size_t glance_cam_local_timestamp(uint8_t *out, size_t out_len);
 
 // ---- Files ----
 
+// Gives the file at `from` the name `to` in one step, on the same disk and without ever replacing
+// anything. Paths are UTF-8. Returns 0, or a positive errno and changes nothing: EEXIST when `to` is
+// taken, ENOTSUP when the disk has no such step.
+int32_t glance_cam_publish_exclusive(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
 // Moves the file at the UTF-8 `path` to the Trash, where Finder can put it back. Returns 0, or a
 // positive errno: ENOENT when there is no such file.
 int32_t glance_cam_trash_file(const uint8_t *path, size_t path_len);

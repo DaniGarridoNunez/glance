@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <os/lock.h>
+#include <stdio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1047,14 +1048,16 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
             [weak heardFrom:note.object epoch:epoch then:^(GlanceCamera *camera) { [camera failEpoch:epoch text:text]; }];
         }],
         [center addObserverForName:AVCaptureSessionWasInterruptedNotification object:session queue:nil usingBlock:^(NSNotification *note) {
-            [weak heardFrom:note.object epoch:epoch then:^(GlanceCamera *camera) { [camera interruptEpoch:epoch]; }];
+            (void)note;
+            // Here and now, not on _sessionQueue: until that queue gets to it, the old picture could be saved.
+            [weak interruptEpoch:epoch];
         }],
         [center addObserverForName:AVCaptureSessionInterruptionEndedNotification object:session queue:nil usingBlock:^(NSNotification *note) {
-            [weak heardFrom:note.object epoch:epoch then:^(GlanceCamera *camera) { [camera resumeEpoch:epoch]; }];
+            [weak heardResumeFrom:note.object epoch:epoch];
         }],
         // Should the system restart the session without saying that the interruption ended.
         [center addObserverForName:AVCaptureSessionDidStartRunningNotification object:session queue:nil usingBlock:^(NSNotification *note) {
-            [weak heardFrom:note.object epoch:epoch then:^(GlanceCamera *camera) { [camera resumeEpoch:epoch]; }];
+            [weak heardResumeFrom:note.object epoch:epoch];
         }],
     ];
 }
@@ -1068,7 +1071,8 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 }
 
 // Another process holds the camera. The picture goes, frozen or not, and the first frame after the
-// interruption makes the camera RUNNING again.
+// interruption makes the camera RUNNING again. Safe on any thread, and done when it returns. The epoch
+// alone says that the news is of the session in use, because every run observes its session anew.
 - (void)interruptEpoch:(uint64_t)epoch {
     os_unfair_lock_lock(&_lock);
     if (!_demo && _epoch == epoch && [self isLiveLocked]) {
@@ -1080,11 +1084,19 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     os_unfair_lock_unlock(&_lock);
 }
 
-// On _sessionQueue.
-- (void)resumeEpoch:(uint64_t)epoch {
+// `session` runs again. Notes the feed as the news arrives, so that an interruption that comes before the
+// queues get to it outranks it.
+- (void)heardResumeFrom:(AVCaptureSession *)session epoch:(uint64_t)epoch {
     os_unfair_lock_lock(&_lock);
-    bool live = !_demo && _epoch == epoch && [self isLiveLocked];
     uint64_t feed = _feedEpoch;
+    os_unfair_lock_unlock(&_lock);
+    [self heardFrom:session epoch:epoch then:^(GlanceCamera *camera) { [camera resumeEpoch:epoch feed:feed]; }];
+}
+
+// On _sessionQueue.
+- (void)resumeEpoch:(uint64_t)epoch feed:(uint64_t)feed {
+    os_unfair_lock_lock(&_lock);
+    bool live = !_demo && _epoch == epoch && _feedEpoch == feed && [self isLiveLocked];
     os_unfair_lock_unlock(&_lock);
     if (!live) return;
     // Behind the frames still waiting there, which are from before the interruption.
@@ -1827,6 +1839,15 @@ size_t glance_cam_local_timestamp(uint8_t *out, size_t out_len) {
     size_t len = strftime(text, sizeof text, "%Y-%m-%d-%H%M%S", &local);
     if (len > 0 && out && out_len >= len) memcpy(out, text, len);
     return len;
+}
+
+int32_t glance_cam_publish_exclusive(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    @autoreleasepool {
+        NSString *source = text_from(from, from_len);
+        NSString *target = text_from(to, to_len);
+        if (source.length == 0 || target.length == 0) return EINVAL;
+        return renamex_np(source.UTF8String, target.UTF8String, RENAME_EXCL) == 0 ? 0 : errno;
+    }
 }
 
 int32_t glance_cam_trash_file(const uint8_t *path, size_t path_len) {

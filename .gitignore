@@ -1,7 +1,18 @@
+# Built
 dist/
 build/
+verify-renders/
 .blood/
 *.o
 *.dSYM
+*.dmg
+*.zip
+
+# Never commit: secrets and signing files
+.env*
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
+
 .DS_Store
-verify-renders/

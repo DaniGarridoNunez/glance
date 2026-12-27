@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
-# Builds dist/Glance.app: a release binary, a drawn icon and an ad-hoc signature.
+# Builds dist/Glance.app: a release binary, a drawn icon and a signature.
+#
+# macOS remembers the camera permission by signature, so the app is signed with the first "Apple
+# Development" certificate on this Mac. Without one it is signed ad hoc, and macOS may ask again after a
+# rebuild. SIGN=<name> requires another certificate, as scripts/release.sh does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BLOOD="$(command -v blood || echo "$HOME/.blood/bin/blood")"
 [ -x "$BLOOD" ] || { echo "error: blood not found; install it or put it on PATH" >&2; exit 1; }
+
+identity="$(security find-identity -v -p codesigning |
+    awk -v name="\"${SIGN:-Apple Development}" 'index($0, name) && !found { print $2; found = 1 }')"
+stamp=--timestamp=none
+if [ -n "${SIGN:-}" ]; then
+    [ -n "$identity" ] || { echo "error: no certificate \"$SIGN\" on this Mac" >&2; exit 1; }
+    stamp=--timestamp
+fi
 
 APP=dist/Glance.app
 mkdir -p build dist
@@ -174,31 +186,37 @@ mkdir -p "$STAGED/Contents/MacOS" "$STAGED/Contents/Resources"
 cp "$BUILD_TMP/Glance" "$STAGED/Contents/MacOS/Glance"
 cp "$BUILD_TMP/Glance.icns" "$STAGED/Contents/Resources/Glance.icns"
 cp assets/Info.plist "$STAGED/Contents/Info.plist"
+# What ends up inside the app wants its licenses to go along.
+LICENSES="$STAGED/Contents/Resources/Licenses"
+mkdir "$LICENSES"
+cp LICENSE "$LICENSES/Glance.txt"
+TOOLCHAIN="$(dirname "$(realpath "$BLOOD")")"
+[ ! -f "$TOOLCHAIN/LICENSE" ] || cp "$TOOLCHAIN/LICENSE" "$LICENSES/Blood.txt"
+for notice in THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+    [ ! -f "$TOOLCHAIN/$notice" ] || cp "$TOOLCHAIN/$notice" "$LICENSES/"
+done
 plutil -lint "$STAGED/Contents/Info.plist"
 
-echo "==> Signing"
-codesign --force --deep --sign - "$STAGED"
+if [ -n "$identity" ]; then echo "==> Signing (${SIGN:-Apple Development})"; else echo "==> Signing (ad hoc)"; fi
+# The hardened runtime keeps other programs from putting their code into Glance and using its camera.
+codesign --force --options runtime "$stamp" --entitlements assets/Glance.entitlements --sign "${identity:--}" "$STAGED"
 codesign --verify --deep --strict "$STAGED"
 
 echo "==> Replacing $APP"
 # One step: at no moment is there no app, or half of one. The old one, if any, ends up in $STAGE_DIR.
-# Another run may put its app there or trade it at any time, so each way is tried until one holds.
 cat > "$BUILD_TMP/install.swift" <<'SWIFT'
 import Darwin
 
 let (staged, app) = (CommandLine.arguments[1], CommandLine.arguments[2])
-for _ in 0..<100 {
-    if renamex_np(staged, app, UInt32(RENAME_SWAP)) == 0 { exit(0) }
-    guard errno == ENOENT else { break }
-    if renamex_np(staged, app, UInt32(RENAME_EXCL)) == 0 { exit(0) }
-    guard errno == EEXIST else { break }
-}
+if renamex_np(staged, app, UInt32(RENAME_SWAP)) == 0 { exit(0) }
+if errno == ENOENT && renamex_np(staged, app, UInt32(RENAME_EXCL)) == 0 { exit(0) }
 perror("installing \(app)")
 exit(1)
 SWIFT
-swift "$BUILD_TMP/install.swift" "$STAGED" "$APP"
-codesign --verify --deep --strict "$APP"
-
-# The bare binary, for headless renders.
-mv -f "$BUILD_TMP/Glance" build/Glance
+# One run at a time, so that the app and the bare binary, for headless renders, are always of one build.
+lockf -k build/.bundle.lock bash -euo pipefail -c '
+    swift "$1/install.swift" "$2" "$3"
+    codesign --verify --deep --strict "$3"
+    mv -f "$1/Glance" build/Glance
+' publish "$BUILD_TMP" "$STAGED" "$APP"
 echo "OK: $APP"
