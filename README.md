@@ -31,8 +31,9 @@ The app is signed for your own Mac only. macOS may ask for the camera again afte
 - **Saved as PNG** in `~/Pictures/Glance`. The camera stays live, so you can take several in a row;
   click the thumbnail to copy, reveal, save elsewhere or delete the last one. Delete asks once more,
   then moves the photo to the Trash.
-- **Timer.** 3, 5, 7 or 10 seconds, or any length up to 60. The countdown stays clear of your face,
-  and opening a menu or the last photo cancels it.
+- **Timer.** 3, 5, 7 or 10 seconds, or any length up to 60. It counts down in the corner and in
+  the shutter, clear of your face. Changing the timer, opening a menu or the last photo, or a camera
+  that drops out cancels it.
 - **Ring light.** Lights your face from the edges of the window: neutral, warm or cool.
 - **Freeze, zoom and framing guides** for checking details and lining up a shot.
 - **Stay on top** of other windows.
@@ -79,8 +80,8 @@ To look at the interface without opening a window, draw a scene to a PNG:
 build/Glance --headless-render out.png --scene countdown --width 960 --height 640
 ```
 
-Scenes: `default`, `trueview`, `timer`, `custom_timer`, `countdown`, `ringlight`, `eyeline`, `preview`,
-`shortcuts`, `permission`, `tools`, `fit`, `delete`.
+Scenes: `default`, `trueview`, `timer`, `custom_timer`, `countdown`, `zoomed_countdown`, `ringlight`, `eyeline`,
+`preview`, `shortcuts`, `permission`, `tools`, `tools_toast`, `fit`, `delete`.
 
 | File | Holds |
 |---|---|

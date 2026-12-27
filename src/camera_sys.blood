@@ -49,10 +49,7 @@ pub extern service CameraSys {
     fn request_permission(cam: u64) -> i32 = "glance_cam_request_permission"
     fn open_privacy_settings() -> bool = "glance_cam_open_privacy_settings"
 
-    fn device_count(cam: u64) -> u32 = "glance_cam_device_count"
-    fn device_id(cam: u64, index: u32, mut out: [u8]) -> u64 = "glance_cam_device_id"
-    fn device_name(cam: u64, index: u32, mut out: [u8]) -> u64 = "glance_cam_device_name"
-    fn active_device_id(cam: u64, mut out: [u8]) -> u64 = "glance_cam_active_device_id"
+    fn copy_devices(cam: u64, mut out: [u8]) -> u64 = "glance_cam_copy_devices"
     fn select_device_by_id(cam: u64, id: [u8]) -> i32 = "glance_cam_select_device_by_id"
     fn refresh_devices(cam: u64) -> u32 = "glance_cam_refresh_devices"
 

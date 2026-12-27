@@ -95,7 +95,7 @@ fn with_photo() -> glance.AppState {
 fn counting() -> glance.AppState {
     let s = with_photo()
     s.timer = .Sec5
-    s.countdown = .Some(glance.Countdown.new(5, T0))
+    s.countdown = .Some(glance.Countdown.new(5, T0, 0))
     s.now_ns = T0 + 2 * glance.NS_PER_SEC
     s
 }
@@ -168,7 +168,7 @@ fn check_fits(name: str, s: glance.AppState, w: f32, h: f32) {
 }
 
 fn check_everywhere(name: str, s: glance.AppState) {
-    let sizes: [(f32, f32); 5] = [(960.0, 640.0), (480.0, 360.0), (819.0, 500.0), (820.0, 400.0), (1920.0, 1080.0)]
+    let sizes: [(f32, f32); 6] = [(960.0, 640.0), (480.0, 360.0), (819.0, 500.0), (820.0, 360.0), (820.0, 400.0), (1920.0, 1080.0)]
     for size in sizes { check_fits(name, s, size.0, size.1) }
 }
 
@@ -361,50 +361,156 @@ fn overlaps(a: ui.Rect, b: ui.Rect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
-/// Where a face is in a `w` x `h` window: the middle third, from the crown to the chin.
-fn face(w: f32, h: f32) -> ui.Rect { ui.Rect { x: w / 3.0, y: h * 0.10, w: w / 3.0, h: h * 0.48 } }
+const TOP: ui.Id = ui.key("root").child("top_layer")
 
-test "the countdown never covers the face" {
-    let layer = ui.key("root").child("countdown")
-    let sizes: [(f32, f32); 6] = [(480.0, 360.0), (599.0, 400.0), (820.0, 480.0), (600.0, 600.0), (960.0, 640.0), (1920.0, 1080.0)]
+fn dock_rect(w: ui.Scene<glance.Msg>) -> ui.Rect { w.rect_of(ui.key("root").child("dock_layer").child("dock")) ?? NOWHERE }
+fn capsule_rect(w: ui.Scene<glance.Msg>) -> ui.Rect { w.rect_of(TOP.child("capsule")) ?? NOWHERE }
+
+/// Overlaps everything, so that a missing rectangle fails a test.
+const NOWHERE: ui.Rect = ui.Rect { x: -9999.0, y: -9999.0, w: 99999.0, h: 99999.0 }
+
+/// Where people are: the middle half of the window, from above the head to the chest.
+fn subject(w: f32, h: f32) -> ui.Rect { ui.Rect { x: w * 0.25, y: h * 0.12, w: w * 0.5, h: h * 0.68 } }
+
+/// The demo's head and hair, then its shoulders, in a `w` x `h` window filled by the picture at `zoom`.
+/// The proportions are those of `render_demo` in the bridge.
+fn demo_person(w: f32, h: f32, zoom: f32) -> [ui.Rect; 2] {
+    let u = glance.AspectMode.Fill.feed_size(1280, 720, w, h).1 * zoom
+    [
+        ui.Rect { x: w * 0.5 - 0.14 * u, y: h * 0.5 - 0.275 * u, w: 0.28 * u, h: 0.39 * u }
+        ui.Rect { x: w * 0.5 - 0.5 * u, y: h * 0.5 + 0.185 * u, w: u, h: u }
+    ]
+}
+
+test "the countdown never covers the person, at any size or zoom" {
+    let badge = ui.key("root").child("countdown").child("badge")
+    let sizes: [(f32, f32); 9] = [
+        (960.0, 640.0), (820.0, 600.0), (820.0, 360.0), (480.0, 360.0), (480.0, 800.0)
+        (819.0, 500.0), (599.0, 400.0), (1000.0, 400.0), (1920.0, 1080.0)
+    ]
     for size in sizes {
         let (w, h) = size
-        let scene = show(Probe { s: counting() }, w, h)
-        let pill = scene.rect_of(layer.child("pill"))
-        let shown = pill ?? scene.rect_of(layer.child("disc")) ?? ui.Rect { x: 0.0, y: 0.0, w, h }
-        let head = face(w, h)
-        if overlaps(shown, head) { dbg("${w}x${h}: countdown at ${shown.y}, face ends at ${head.y + head.h}") }
-        assert !overlaps(shown, head)
-        assert pill.is_some() == (w < DISC_MIN_W || h < DISC_MIN_H)
-        let .Some(bar) = scene.rect_of(ui.key("root").child("dock_layer").child("dock")) else { assert false; return }
-        assert shown.y + shown.h <= bar.y && (shown.x + shown.w * 0.5 - w * 0.5).abs() < 0.5
+        for zoom in ZOOM_CHIPS {
+            let s = counting()
+            s.zoom = zoom
+            let scene = show(Probe { s }, w, h)
+            // Only a tall window zoomed in has a face too wide to leave a corner free.
+            assert scene.rect_of(badge).is_some() == !(h > w && zoom > 1.0)
+            if scene.rect_of(badge) is .Some(shown) {
+                assert !overlaps(shown, subject(w, h))
+                for part in demo_person(w, h, zoom) { assert !overlaps(shown, part) }
+                assert !overlaps(shown, dock_rect(scene)) && !overlaps(shown, capsule_rect(scene))
+                assert shown.x >= 0.0 && shown.x + shown.w <= w
+            }
+
+            // The number in the shutter covers nothing that the dock does not already.
+            let button = scene.rect_of(dock_key("shutter")) ?? NOWHERE
+            let numeral = scene.rect_of(dock_key("shutter").child("face").child("core").child("numeral")) ?? NOWHERE
+            assert !overlaps(numeral, subject(w, h))
+            assert numeral.x >= button.x && numeral.x + numeral.w <= button.x + button.w
+            assert numeral.y >= button.y && numeral.y + numeral.h <= button.y + button.h
+            let dock = dock_rect(scene)
+            assert button.y >= dock.y && button.y + button.h <= dock.y + dock.h
+        }
     }
 }
 
-test "the small countdown is a pill just above the dock" {
-    let scene = show(Probe { s: counting() }, 480.0, 360.0)
-    let .Some(pill) = scene.rect_of(ui.key("root").child("countdown").child("pill")) else { assert false; return }
-    let .Some(bar) = scene.rect_of(ui.key("root").child("dock_layer").child("dock")) else { assert false; return }
-    assert pill.h >= 56.0 && pill.h <= 64.0 && pill.w < 200.0
-    // The demo's chin is at 220.
-    assert pill.y >= 217.0 && bar.y - (pill.y + pill.h) >= 3.0
-    assert scene.rect_of(ui.key("root").child("countdown").child("disc")) is .None
+test "the badge holds still while the digits change" {
+    let badge = ui.key("root").child("countdown").child("badge")
+    let s = counting()
+    s.countdown = .Some(glance.Countdown.new(60, T0, 0))
+    let sizes: [(f32, f32); 2] = [(960.0, 640.0), (480.0, 360.0)]
+    for size in sizes {
+        s.now_ns = T0
+        let wide = show(Probe { s: s.clone() }, size.0, size.1).rect_of(badge)
+        s.now_ns = T0 + 59 * glance.NS_PER_SEC
+        assert wide.is_some() && show(Probe { s: s.clone() }, size.0, size.1).rect_of(badge) == wide
+        check_fits("two digits", s, size.0, size.1)
+    }
+    s.zoom = 2.5
+    check_fits("the shutter counts alone", s, 480.0, 800.0)
+    s.toast = .Some(glance.Toast { message: "Photo saved", kind: .Success, started_ns: s.now_ns })
+    check_toast("zoomed in a tall window", s, 480.0, 800.0)
 }
 
-test "a toast never covers a popover" {
-    let toast = ui.key("root").child("toast_layer").child("toast")
-    let card = ui.key("root").child("popover").child("anchor").child("card")
-    let sizes: [(f32, f32); 4] = [(480.0, 360.0), (819.0, 500.0), (820.0, 400.0), (960.0, 640.0)]
+/// The toast, wherever it is, and whether it took the badges' place. Fails when it is not there once.
+fn toast_rect(w: ui.Scene<glance.Msg>) -> (ui.Rect, bool) {
+    let below = w.rect_of(ui.key("root").child("toast_layer").child("toast"))
+    let in_bar = w.rect_of(TOP.child("said").child("toast"))
+    assert below.is_some() != in_bar.is_some()
+    (below ?? in_bar ?? NOWHERE, in_bar.is_some())
+}
+
+/// Everything a toast may never cover, at `w` x `h`.
+fn check_toast(name: str, s: glance.AppState, w: f32, h: f32) {
+    let scene = show(Probe { s: s.clone() }, w, h)
+    let (toast, in_bar) = toast_rect(scene)
+    let root = ui.key("root")
+    let others = [
+        ("card", scene.rect_of(root.child("popover").child("anchor").child("card")))
+        ("countdown", scene.rect_of(root.child("countdown").child("badge")))
+        ("status", scene.rect_of(root.child("status").child("card")))
+        ("camera capsule", .Some(capsule_rect(scene)))
+        ("dock", .Some(dock_rect(scene)))
+        ("badges", if in_bar { scene.rect_of(TOP.child("badges").child("frozen")) } else { scene.rect_of(TOP.child("badges")) })
+    ]
+    for other in others {
+        let .Some(r) = other.1 else { continue }
+        if overlaps(toast, r) { dbg("${name} ${w}x${h}: toast ${toast.x},${toast.y} ${toast.w}x${toast.h} covers the ${other.0} at ${r.x},${r.y}") }
+        assert !overlaps(toast, r)
+    }
+    // Clear of the window's own buttons too.
+    assert toast.y >= 0.0 && toast.x >= if in_bar { 84.0 } else { 0.0 } && toast.x + toast.w <= w
+}
+
+const MESSAGES: [str; 4] = [
+    "Timer cancelled", "Saved Glance-2026-12-27-094100-12.png", "The photo could not be shown in Finder"
+    "The camera changed before the photo was taken by a mile",
+]
+
+test "Quick Tools opened during a countdown is never covered by Timer cancelled" {
+    let sizes: [(f32, f32); 4] = [(820.0, 360.0), (480.0, 360.0), (820.0, 400.0), (960.0, 640.0)]
     for size in sizes {
-        for popover in [glance.Popover.Tools, glance.Popover.Timer] {
-            let s = with_photo()
-            s.popover = popover
-            s.toast = .Some(glance.Toast { message: "The photo could not be shown in Finder", kind: .Failure, started_ns: T0 })
-            let scene = show(Probe { s }, size.0, size.1)
-            let .Some(a) = scene.rect_of(toast) else { assert false; return }
-            let .Some(b) = scene.rect_of(card) else { assert false; return }
-            if overlaps(a, b) { dbg("${size.0}x${size.1} ${popover}: toast ${a.y}+${a.h}, card ${b.y}") }
-            assert !overlaps(a, b)
+        // Through the reducer, as it happens.
+        let s = counting()
+        s.frozen = true
+        glance.reducer.update(mut s, .TogglePopover { popover: .Tools })
+        assert s.toast is .Some(t) && t.message == "Timer cancelled"
+        check_toast("tools", s, size.0, size.1)
+        check_fits("tools and toast", s, size.0, size.1)
+        let scene = show(Probe { s: s.clone() }, size.0, size.1)
+        assert scene.rect_of(ui.key("root").child("popover").child("anchor").child("card")).is_some()
+        assert toast_rect(scene).1 == (size.1 < 400.0)
+        // The badges are back once it is gone.
+        s.toast = .None
+        assert show(Probe { s }, size.0, size.1).rect_of(TOP.child("badges").child("frozen")).is_some()
+    }
+}
+
+test "a toast never covers a card, the countdown or the top bar, at any size" {
+    for width in [480.0f32, 585.0, 640.0, 819.0, 820.0, 960.0] {
+        for step in 0..12 {
+            let height = 360.0 + 24.0 * step.to_f32()
+            for message in MESSAGES {
+                let toast = glance.Toast { message: message.clone(), kind: .Failure, started_ns: T0 }
+                for popover in [glance.Popover.Tools, glance.Popover.Timer, glance.Popover.Camera] {
+                    let s = with_photo()
+                    s.frozen = true
+                    s.popover = popover
+                    s.toast = .Some(toast.clone())
+                    check_toast("${popover}", s, width, height)
+                    s.timer_draft.editing = popover == .Timer
+                    check_toast("${popover}, editing", s, width, height)
+                }
+                let s = counting()
+                s.frozen = true
+                s.toast = .Some(glance.Toast { started_ns: s.now_ns, ..toast.clone() })
+                check_toast("countdown", s, width, height)
+                s = with_photo()
+                s.status = .PermissionDenied
+                s.toast = .Some(toast.clone())
+                check_toast("no camera", s, width, height)
+            }
         }
     }
 }
@@ -464,11 +570,6 @@ test "a photo's time reads as a date, and other text stays" {
     assert taken_at("2026-12-27-094100") == "27 Dec 2026, 09:41"
     assert taken_at("2026-13-27-094100") == "2026-13-27-094100"
     assert taken_at("yesterday") == "yesterday"
-}
-
-test "the countdown leaves the face in view" {
-    let .Some(r) = show(Probe { s: counting() }, 960.0, 640.0).rect_of(ui.key("root").child("countdown").child("disc")) else { assert false; return }
-    assert r.y > 640.0 * 0.55
 }
 
 test "the dock sends its messages at both sizes" {

@@ -44,7 +44,7 @@
 
 // glance_cam_session_state.
 #define GLANCE_CAM_SESSION_IDLE         0u // Never started, or stopped.
-#define GLANCE_CAM_SESSION_STARTING     1u // Started; no frame yet.
+#define GLANCE_CAM_SESSION_STARTING     1u // Started, or interrupted by another app; no frame yet.
 #define GLANCE_CAM_SESSION_RUNNING      2u // Frames are arriving.
 #define GLANCE_CAM_SESSION_NO_CAMERA    3u // There is no camera to use.
 #define GLANCE_CAM_SESSION_DISCONNECTED 4u // The active camera was unplugged.
@@ -53,8 +53,11 @@
 // glance_cam_drain_wake event bits.
 #define GLANCE_CAM_EVENT_FRAME      (1u << 0) // frame_generation moved.
 #define GLANCE_CAM_EVENT_PERMISSION (1u << 1) // permission_status may have changed.
-#define GLANCE_CAM_EVENT_DEVICES    (1u << 2) // The device list or active index changed.
+#define GLANCE_CAM_EVENT_DEVICES    (1u << 2) // The device list or the selected camera changed.
 #define GLANCE_CAM_EVENT_SESSION    (1u << 3) // session_state changed.
+
+// The selected camera's index in glance_cam_copy_devices when it is not in the list.
+#define GLANCE_CAM_NO_DEVICE 0xFFFFFFFFu
 
 #define GLANCE_CAM_ZOOM_MIN       1.0f
 #define GLANCE_CAM_ZOOM_MAX       2.5f
@@ -115,14 +118,16 @@ bool glance_cam_open_privacy_settings(void);
 
 // ---- Cameras ----
 
-// The cached list; indices hold until refresh_devices or EVENT_DEVICES, and are only for reading it.
-// In demo mode there are two fixed cameras, ids "demo-0" and "demo-1".
-uint32_t glance_cam_device_count(uint64_t cam);
-// The stable unique id (AVCaptureDevice.uniqueID); length 0 when out of range.
-size_t glance_cam_device_id(uint64_t cam, uint32_t index, uint8_t *out, size_t out_len);
-size_t glance_cam_device_name(uint64_t cam, uint32_t index, uint8_t *out, size_t out_len);
-// The id of the selected camera; length 0 when there is none in the list.
-size_t glance_cam_active_device_id(uint64_t cam, uint8_t *out, size_t out_len);
+// Copies the cached list and the selected camera, all read at one moment: an id can never come with the
+// name of another camera. Returns the full length and writes only when `out_len` holds it all, so size it
+// with a zero-length buffer; the list can grow between calls, so check the length again.
+//
+//   u32 count, u32 index of the selected camera or GLANCE_CAM_NO_DEVICE, then for each camera
+//   u32 length, the stable unique id (AVCaptureDevice.uniqueID), u32 length, the name
+//
+// Numbers are little-endian and unaligned, texts UTF-8. In demo mode there are two fixed cameras, ids
+// "demo-0" and "demo-1". 0 for an unknown handle.
+size_t glance_cam_copy_devices(uint64_t cam, uint8_t *out, size_t out_len);
 // Selects a camera by its unique id, switching without a stop/start if running. Clears a freeze.
 // ERR_NO_DEVICE when no camera in the list has that id. Changing the camera drops the stored frame
 // and starts a new epoch: a running session is SESSION_STARTING until the new camera delivers.
@@ -147,8 +152,9 @@ int32_t glance_cam_set_frozen(uint64_t cam, bool frozen);
 
 // ---- Frames ----
 //
-// An epoch is one run of one camera. Starting, stopping, switching, losing a camera and failing each
-// begin a new one, so a frame's epoch says which run it came from.
+// An epoch is one unbroken run of one camera. Starting, stopping, switching, losing a camera, failing and
+// being interrupted by another app each begin a new one, so a frame's epoch says which run it came from.
+// An interruption also drops the stored frame and ends a freeze.
 
 // Starts at 0 (no frame) and increases whenever copy_frame_bgra would give a different picture.
 uint64_t glance_cam_frame_generation(uint64_t cam);
@@ -169,10 +175,10 @@ int32_t glance_cam_copy_frame_bgra(uint64_t cam, uint8_t *dst, size_t dst_len, u
 // Encodes the current picture as an sRGB PNG: what copy_frame_bgra gives, cropped around its centre
 // to `aspect` (width / height), or whole when `aspect` is 0, negative or not finite. Sides stay even.
 // `epoch` is the one copy_frame_bgra gave for the picture on screen; ERR_STALE when the camera has
-// changed since, so a photo never comes from a camera that is gone. On OK writes a non-zero token
-// owning the bytes, their length and the pixel size. Read them with copy_bytes, then call free_bytes
-// once. On failure writes zeros. Encoding blocks the caller for a noticeable part of a frame, so
-// start the flash first.
+// changed or was interrupted since, or a real camera is not SESSION_RUNNING. On OK writes a non-zero
+// token owning the bytes, their length and the pixel size. Read them with copy_bytes, then call
+// free_bytes once. On failure writes zeros. Encoding blocks the caller for a noticeable part of a
+// frame, so start the flash first.
 int32_t glance_cam_capture_png(uint64_t cam, uint64_t epoch, float aspect, uint64_t *out_token,
                                uint64_t *out_len, uint32_t *out_w, uint32_t *out_h);
 // Copies the token's bytes; returns the count, or 0 for an unknown token or a short buffer.

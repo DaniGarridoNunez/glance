@@ -9,6 +9,9 @@
 //
 // Every start, stop and switch takes a new `_epoch`. Work and frames carry the epoch they were made
 // for and are dropped once it is stale, so a late callback cannot revive a stopped camera.
+//
+// Pictures are stamped with `_feedEpoch`, the only epoch the app sees. It moves with `_epoch`, and also
+// when another app interrupts the camera: the run goes on, but nothing from before may be saved.
 
 #import <AVFoundation/AVFoundation.h>
 #import <Accelerate/Accelerate.h>
@@ -41,12 +44,20 @@ static void put_u64(uint64_t *out, uint64_t value) {
     if (out) *out = value;
 }
 
-// The string getter contract: always the full length, bytes only when they all fit.
-static size_t put_text(NSString *text, uint8_t *out, size_t out_len) {
-    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
-    size_t len = utf8.length;
-    if (len > 0 && out && out_len >= len) memcpy(out, utf8.bytes, len);
+// The getter contract: always the full length, bytes only when they all fit.
+static size_t put_data(NSData *data, uint8_t *out, size_t out_len) {
+    size_t len = data.length;
+    if (len > 0 && out && out_len >= len) memcpy(out, data.bytes, len);
     return len;
+}
+
+static size_t put_text(NSString *text, uint8_t *out, size_t out_len) {
+    return put_data([text dataUsingEncoding:NSUTF8StringEncoding], out, out_len);
+}
+
+static void append_le(NSMutableData *data, uint32_t value) {
+    const uint32_t little = CFSwapInt32HostToLittle(value);
+    [data appendBytes:&little length:sizeof little];
 }
 
 // Nil when it is not UTF-8.
@@ -656,6 +667,8 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     bool _demo;
     bool _wantRunning; // The app asked to run, so a camera that comes back starts again.
     uint64_t _epoch;
+    uint64_t _feedEpoch;
+    bool _interrupted; // Another app has the camera, so any frame that arrives is an old one.
     uint32_t _state;
     NSString *_lastError;
 
@@ -667,7 +680,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     id _activeObserver;
 
     GlanceFrame *_raw;
-    uint64_t _rawEpoch; // The epoch `_raw` was made in.
+    uint64_t _rawEpoch; // The `_feedEpoch` when `_raw` was made.
     GlanceFrame *_lastPhoto; // The picture last given by capturePNG, for the thumbnail.
     uint64_t _generation;
     bool _mirrored;
@@ -723,7 +736,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     _deviceObservers = nil;
     _activeObserver = nil;
     _wantRunning = false;
-    _epoch++;
+    [self newEpochLocked];
     _raw = nil;
     _lastPhoto = nil;
     [self closePipeLocked];
@@ -786,6 +799,12 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     if (_state == state) return;
     _state = state;
     [self raiseLocked:GLANCE_CAM_EVENT_SESSION];
+}
+
+- (uint64_t)newEpochLocked {
+    _feedEpoch++;
+    _interrupted = false;
+    return ++_epoch;
 }
 
 - (bool)isLiveLocked {
@@ -870,7 +889,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 }
 
 - (void)beginLocked {
-    uint64_t epoch = ++_epoch;
+    uint64_t epoch = [self newEpochLocked];
     NSString *uid = _activeID;
     _wantRunning = true;
     _lastError = nil;
@@ -887,12 +906,11 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     _frozen = false;
 }
 
-// Takes a new epoch and turns the camera off, unless a later start gets there first.
+// Takes a new epoch and turns the camera off. Always, however many changes follow: the queue is serial,
+// so what this discards is what ran before it, and a later start builds a session of its own.
 - (void)endLocked {
-    uint64_t epoch = ++_epoch;
-    dispatch_async(_sessionQueue, ^{
-        if ([self isCurrent:epoch]) [self discardSession];
-    });
+    [self newEpochLocked];
+    dispatch_async(_sessionQueue, ^{ [self discardSession]; });
 }
 
 - (void)stop {
@@ -1034,6 +1052,10 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
         [center addObserverForName:AVCaptureSessionInterruptionEndedNotification object:session queue:nil usingBlock:^(NSNotification *note) {
             [weak heardFrom:note.object epoch:epoch then:^(GlanceCamera *camera) { [camera resumeEpoch:epoch]; }];
         }],
+        // Should the system restart the session without saying that the interruption ended.
+        [center addObserverForName:AVCaptureSessionDidStartRunningNotification object:session queue:nil usingBlock:^(NSNotification *note) {
+            [weak heardFrom:note.object epoch:epoch then:^(GlanceCamera *camera) { [camera resumeEpoch:epoch]; }];
+        }],
     ];
 }
 
@@ -1045,10 +1067,16 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     });
 }
 
-// Another process holds the camera. The next frame makes it RUNNING again.
+// Another process holds the camera. The picture goes, frozen or not, and the first frame after the
+// interruption makes the camera RUNNING again.
 - (void)interruptEpoch:(uint64_t)epoch {
     os_unfair_lock_lock(&_lock);
-    if (!_demo && _epoch == epoch && _state == GLANCE_CAM_SESSION_RUNNING) [self setStateLocked:GLANCE_CAM_SESSION_STARTING];
+    if (!_demo && _epoch == epoch && [self isLiveLocked]) {
+        _feedEpoch++;
+        _interrupted = true;
+        [self dropPictureLocked];
+        [self setStateLocked:GLANCE_CAM_SESSION_STARTING];
+    }
     os_unfair_lock_unlock(&_lock);
 }
 
@@ -1056,8 +1084,12 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 - (void)resumeEpoch:(uint64_t)epoch {
     os_unfair_lock_lock(&_lock);
     bool live = !_demo && _epoch == epoch && [self isLiveLocked];
+    uint64_t feed = _feedEpoch;
     os_unfair_lock_unlock(&_lock);
-    if (!live || _session.isRunning) return;
+    if (!live) return;
+    // Behind the frames still waiting there, which are from before the interruption.
+    dispatch_async(_captureQueue, ^{ [self takeFramesAgainInFeed:feed]; });
+    if (_session.isRunning) return;
     @try {
         [_session startRunning];
     } @catch (NSException *exception) {
@@ -1065,10 +1097,17 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     }
 }
 
+- (void)takeFramesAgainInFeed:(uint64_t)feed {
+    os_unfair_lock_lock(&_lock);
+    if (_feedEpoch == feed) _interrupted = false;
+    os_unfair_lock_unlock(&_lock);
+}
+
 - (void)receivePixels:(CVPixelBufferRef)pixels epoch:(uint64_t)epoch {
     @autoreleasepool {
         os_unfair_lock_lock(&_lock);
-        bool current = !_closed && !_demo && _epoch == epoch && [self isLiveLocked];
+        bool current = !_closed && !_demo && _epoch == epoch && !_interrupted && [self isLiveLocked];
+        uint64_t feed = _feedEpoch;
         bool frozen = _frozen;
         if (current && frozen) [self setStateLocked:GLANCE_CAM_SESSION_RUNNING];
         os_unfair_lock_unlock(&_lock);
@@ -1080,7 +1119,8 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
         // Freed after the lock is released: it can be eight megabytes.
         GlanceFrame *old = nil;
         os_unfair_lock_lock(&_lock);
-        if (!_closed && !_demo && _epoch == epoch && [self isLiveLocked]) {
+        // The feed moves with every new epoch, and when the camera was interrupted during the copy.
+        if (!_closed && !_demo && _feedEpoch == feed && [self isLiveLocked]) {
             [self setStateLocked:GLANCE_CAM_SESSION_RUNNING];
             if (!_frozen) {
                 old = _raw;
@@ -1094,7 +1134,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 
 - (void)showLocked:(GlanceFrame *)frame {
     _raw = frame;
-    _rawEpoch = _epoch;
+    _rawEpoch = _feedEpoch;
     [self pictureChangedLocked];
 }
 
@@ -1201,14 +1241,6 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     return [self indexLocked:_activeID];
 }
 
-// Nil when the selected camera is not in the list.
-- (NSString *)activeDeviceID {
-    os_unfair_lock_lock(&_lock);
-    NSString *uid = [self activeIndexLocked] >= 0 ? _activeID : nil;
-    os_unfair_lock_unlock(&_lock);
-    return uid;
-}
-
 - (uint32_t)deviceCount {
     os_unfair_lock_lock(&_lock);
     uint32_t count = (uint32_t)_devices.count;
@@ -1216,11 +1248,25 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     return count;
 }
 
-- (GlanceDevice *)deviceAt:(uint32_t)index {
+// The layout of glance_cam_copy_devices. One lock covers the list and the active camera, and a list is
+// never changed once it is in place, so the names, the ids and the active one always belong together.
+- (NSData *)packedDevices {
     os_unfair_lock_lock(&_lock);
-    GlanceDevice *device = index < _devices.count ? _devices[index] : nil;
+    NSArray<GlanceDevice *> *devices = _devices;
+    int32_t active = [self activeIndexLocked];
     os_unfair_lock_unlock(&_lock);
-    return device;
+
+    NSMutableData *packed = [NSMutableData data];
+    append_le(packed, (uint32_t)devices.count);
+    append_le(packed, active < 0 ? GLANCE_CAM_NO_DEVICE : (uint32_t)active);
+    for (GlanceDevice *device in devices) {
+        for (NSString *text in @[ device.uid, device.name ]) {
+            NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+            append_le(packed, (uint32_t)utf8.length);
+            [packed appendData:utf8];
+        }
+    }
+    return packed;
 }
 
 - (uint32_t)refreshDevices {
@@ -1325,7 +1371,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
         }
         if (!_demo && _wantRunning && (!same || ![self isLiveLocked])) [self beginLocked];
         if (_demo && !same) {
-            _epoch++;
+            [self newEpochLocked];
             if (_state == GLANCE_CAM_SESSION_RUNNING) [self setStateLocked:GLANCE_CAM_SESSION_STARTING];
         }
     }
@@ -1369,6 +1415,12 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 
 // Nil before the first frame.
 - (GlanceLook *)look {
+    return [self lookForPhotoOfEpoch:NULL result:NULL];
+}
+
+// With `epoch`, nil also unless a photo of that epoch may be taken now. All decided under one lock, so
+// that no interruption fits between the check and the picture.
+- (GlanceLook *)lookForPhotoOfEpoch:(const uint64_t *)epoch result:(int32_t *)out_result {
     GlanceLook *look = [[GlanceLook alloc] init];
     os_unfair_lock_lock(&_lock);
     look->raw = _raw;
@@ -1376,8 +1428,11 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
     look->zoom = _zoom;
     look->generation = _generation;
     look->epoch = _rawEpoch;
+    bool fresh = !_closed && (_demo || _state == GLANCE_CAM_SESSION_RUNNING) && epoch && _rawEpoch == *epoch && _feedEpoch == *epoch;
     os_unfair_lock_unlock(&_lock);
-    return look->raw ? look : nil;
+    int32_t result = !look->raw ? GLANCE_CAM_ERR_NO_FRAME : epoch && !fresh ? GLANCE_CAM_ERR_STALE : GLANCE_CAM_OK;
+    if (out_result) *out_result = result;
+    return result == GLANCE_CAM_OK ? look : nil;
 }
 
 - (uint64_t)generation {
@@ -1388,15 +1443,8 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 }
 
 - (NSData *)capturePNGOfEpoch:(uint64_t)epoch aspect:(float)aspect picture:(GlanceFrame **)out_picture result:(int32_t *)out_result {
-    GlanceLook *look = self.look;
-    if (!look) {
-        *out_result = GLANCE_CAM_ERR_NO_FRAME;
-        return nil;
-    }
-    if (look->epoch != epoch || ![self isCurrent:epoch]) {
-        *out_result = GLANCE_CAM_ERR_STALE;
-        return nil;
-    }
+    GlanceLook *look = [self lookForPhotoOfEpoch:&epoch result:out_result];
+    if (!look) return nil;
     look->aspect = aspect;
     GlanceFrame *picture = picture_from_look(look);
     NSData *png = picture ? png_from_picture(picture) : nil;
@@ -1447,10 +1495,7 @@ static NSArray<GlanceDevice *> *demo_devices(void) {
 - (void)setDemo:(bool)demo {
     os_unfair_lock_lock(&_lock);
     if (_demo != demo && !_closed) {
-        // One new epoch for the whole change. A second one would make the teardown queued by
-        // endLocked look stale, and the hardware would stay on.
-        if (demo) [self endLocked];
-        else _epoch++;
+        [self endLocked];
         _demo = demo;
         _wantRunning = false;
         [self dropPictureLocked];
@@ -1609,27 +1654,9 @@ bool glance_cam_open_privacy_settings(void) {
     }
 }
 
-uint32_t glance_cam_device_count(uint64_t cam) {
+size_t glance_cam_copy_devices(uint64_t cam, uint8_t *out, size_t out_len) {
     @autoreleasepool {
-        return [camera_for(cam) deviceCount];
-    }
-}
-
-size_t glance_cam_device_id(uint64_t cam, uint32_t index, uint8_t *out, size_t out_len) {
-    @autoreleasepool {
-        return put_text([camera_for(cam) deviceAt:index].uid, out, out_len);
-    }
-}
-
-size_t glance_cam_device_name(uint64_t cam, uint32_t index, uint8_t *out, size_t out_len) {
-    @autoreleasepool {
-        return put_text([camera_for(cam) deviceAt:index].name, out, out_len);
-    }
-}
-
-size_t glance_cam_active_device_id(uint64_t cam, uint8_t *out, size_t out_len) {
-    @autoreleasepool {
-        return put_text([camera_for(cam) activeDeviceID], out, out_len);
+        return put_data([camera_for(cam) packedDevices], out, out_len);
     }
 }
 

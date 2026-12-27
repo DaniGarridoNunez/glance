@@ -11,9 +11,6 @@ namespace glance.view
 /// Narrower than this, the dock and top bar show fewer words, and Guide and Pin live only in Quick
 /// Tools.
 pub const FULL_MIN_W: f32 = 820.0
-/// Smaller than this either way, the countdown is a pill: its disc would cover the face.
-pub const DISC_MIN_W: f32 = 600.0
-pub const DISC_MIN_H: f32 = 600.0
 
 const TIMER_CHIPS: [glance.TimerPreset; 5] = [.Off, .Sec3, .Sec5, .Sec7, .Sec10]
 const ZOOM_CHIPS: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 2.5]
@@ -32,12 +29,17 @@ struct Frame {
     /// From the window's bottom edge to the dock.
     margin: f32
     top: f32
+    /// The camera capsule, the tallest thing in the top bar.
+    bar_h: f32
     dock_h: f32
     /// Each side of the dock, equal so that the shutter sits on the window's centre line.
     side: f32
     dock_w: f32
 }
 
+/// The top bar's ends. The left one clears the window's close, minimise and zoom buttons.
+const BAR_LEFT: f32 = 84.0
+const BAR_RIGHT: f32 = 16.0
 const DOCK_GAP: f32 = 10.0
 const DOCK_PAD_X: f32 = 14.0
 
@@ -48,6 +50,7 @@ fn Frame.of(size: ui.Size) -> Frame {
         w: size.w, h: size.h, full, side
         margin: if full { 20.0 } else { 12.0 }
         top: if full { 14.0 } else { 12.0 }
+        bar_h: if full { glance.theme.TOOL } else { 32.0 }
         dock_h: if full { 76.0 } else { 70.0 }
         dock_w: side * 2.0 + glance.theme.SHUTTER + DOCK_GAP * 2.0 + DOCK_PAD_X * 2.0
     }
@@ -55,6 +58,9 @@ fn Frame.of(size: ui.Size) -> Frame {
 
 /// From the window's bottom edge to a popover above the dock.
 fn Frame.above_dock(f: Frame) -> f32 { f.margin + f.dock_h + 8.0 }
+
+/// From the window's top edge to what sits under the top bar.
+fn Frame.below_bar(f: Frame) -> f32 { f.top + f.bar_h + 8.0 }
 
 // ---- The window ----
 
@@ -65,16 +71,17 @@ pub fn draw(s: glance.AppState, mut v: ui.View<glance.Msg>) {
     let sheet_open = s.shortcuts_open || (s.preview_open && s.last_photo.is_some())
     let hud = v.spring("hud", if s.hud_visible() && !sheet_open { 1.0 } else { 0.0 }, motion.SWIFT)
     keys(s, mut v)
+    let said: Option<PlacedToast> = if s.toast is .Some(t) && !t.is_expired(s.now_ns) { .Some(place_toast(t, s, sheet_open, f, mut v)) } else { .None }
     let root = v.style(ui.Style { bg: .Some(glance.theme.backdrop()) })
     v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
         feed(s, f, mut v)
         if s.ring_light.rgb() is .Some(rgb) { ring(rgb, f, mut v) }
         guides(s, f, mut v)
         flash(s.flash_opacity(), mut v)
-        if s.countdown is .Some(cd) { countdown(cd, s.now_ns, f, mut v) }
+        if s.countdown is .Some(cd) && badge_clear(s, f) { countdown(cd, s.now_ns, f, mut v) }
         if !(s.popover is .None) { outside(mut v) }
         if hud > 0.01 {
-            top_bar(s, f, hud, mut v)
+            top_bar(s, said, f, hud, mut v)
             dock(s, f, hud, mut v)
         }
         // One card at a time, in the order Escape closes them.
@@ -90,9 +97,7 @@ pub fn draw(s: glance.AppState, mut v: ui.View<glance.Msg>) {
                 .None => status_card(s.status, f, mut v)
             }
         }
-        if s.toast is .Some(t) {
-            if !t.is_expired(s.now_ns) { toast(t, !f.full && !(s.popover is .None), f, mut v) }
-        }
+        if said is .Some(p) && !p.in_bar { toast_layer(p, f, mut v) }
     }
 }
 
@@ -327,55 +332,56 @@ fn flash(opacity: f32, mut v: ui.View<glance.Msg>) {
     v.decorative()
 }
 
-/// The countdown's ring, `edge` points wide, filling as the photo comes near, with the number inside.
-fn count_ring(cd: glance.Countdown, now_ns: u64, edge: f32, inset: f32, pt: f32, mut v: ui.View<glance.Msg>) {
+/// How far the countdown is, around a circle that fills the `edge` x `edge` box it is in.
+fn count_arc(cd: glance.Countdown, now_ns: u64, edge: f32, mut v: ui.View<glance.Msg>) {
     let mid = edge * 0.5
     let done = cd.progress(now_ns)
     v.canvas("arc", ui.Size { w: edge, h: edge }) { mut c, _t =>
         let centre = ui.canvas.Pt.new(mid, mid)
         let start = 0.0 - motion.TAU * 0.25
-        c.arc(centre, mid - inset, start, start + motion.TAU, ui.canvas.StrokeStyle { width: 3.0, ink: glance.theme.white(0.14) })
+        c.arc(centre, mid - 1.5, start, start + motion.TAU, ui.canvas.StrokeStyle { width: 3.0, ink: glance.theme.white(0.18) })
         if done > 0.001 {
-            c.arc(centre, mid - inset, start, start + motion.TAU * done, ui.canvas.StrokeStyle { width: 3.0, ink: glance.theme.white(0.95) })
+            c.arc(centre, mid - 1.5, start, start + motion.TAU * done, ui.canvas.StrokeStyle { width: 3.0, ink: glance.theme.crimson() })
         }
     }
     v.decorative()
-    v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        let numeral = v.style(ui.Style { text_trim: .Cap, ..glance.theme.label(glance.theme.font_digits(pt, ui.FACE_SEMIBOLD), glance.theme.text()) })
-        v.text("numeral", "${cd.seconds_left(now_ns)}", numeral)
-        v.describe_live_polite()
-    }
 }
 
-/// The countdown of a small window, as low and as flat as it can be read.
-fn count_pill(cd: glance.Countdown, now_ns: u64, mut v: ui.View<glance.Msg>) {
-    let pill = v.style(ui.Style { blocks_input: false, ..glance.theme.capsule(glance.theme.COUNT_PILL_H) })
-    let pad = ui.Insets { left: 7.0, right: 20.0 }
-    v.row("pill", ui.Box { style: pill, w: .Hug, h: .Fixed { pt: glance.theme.COUNT_PILL_H }, gap: 10.0, align: .Center, pad }) { mut v =>
-        let edge = glance.theme.COUNT_RING
-        v.stack("ring", ui.Box { w: .Fixed { pt: edge }, h: .Fixed { pt: edge } }) { mut v => count_ring(cd, now_ns, edge, 2.0, 20.0, mut v) }
-        text(mut v, "hint", "Esc to cancel", glance.theme.font_medium(12.5), glance.theme.text())
-    }
+fn numeral_style(pt: f32) -> ui.Style {
+    ui.Style { text_trim: .Cap, ..glance.theme.label(glance.theme.font_digits(pt, ui.FACE_SEMIBOLD), glance.theme.text()) }
 }
 
+/// The countdown badge. Its width is fixed, so that it holds still as the digits change.
+fn badge_size(f: Frame) -> ui.Size { if f.full { ui.Size { w: 172.0, h: 72.0 } } else { ui.Size { w: 92.0, h: 52.0 } } }
+
+/// Half of a head's width in the picture, over the picture's height, for someone who fills the frame.
+const HEAD_HALF: f32 = 0.14
+
+/// Whether a centred face leaves room beside it for the badge. Zoomed in in a tall window, none does, and
+/// the shutter counts alone.
+fn badge_clear(s: glance.AppState, f: Frame) -> bool {
+    let picture_h = s.aspect.feed_size(s.feed_w, s.feed_h, f.w, f.h).1 * s.zoom
+    f.w * 0.5 + picture_h * HEAD_HALF <= f.w - BAR_RIGHT - badge_size(f).w
+}
+
+/// The countdown, in the top right corner. People sit in the middle, from the top of the window to the
+/// dock, so only the corners are sure to be free. The shutter counts along, for whoever looks there.
 fn countdown(cd: glance.Countdown, now_ns: u64, f: Frame, mut v: ui.View<glance.Msg>) {
     let layer = v.style(glance.theme.pass_through())
-    let small = f.w < DISC_MIN_W || f.h < DISC_MIN_H
-    // Low, just above the dock, so that people can see their face while they wait. In a small window
-    // every point counts: the chin is right above the pill.
-    let pad = ui.Insets { bottom: f.above_dock() + if small { -4.0 } else { 4.0 } }
-    v.col("countdown", ui.Box { style: layer, w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .End, pad }) { mut v =>
-        if small {
-            count_pill(cd, now_ns, mut v)
-            return
-        }
-        let disc = v.style(ui.Style { blocks_input: false, ..glance.theme.capsule(glance.theme.DISC) })
-        v.stack("disc", ui.Box { style: disc, w: .Fixed { pt: glance.theme.DISC }, h: .Fixed { pt: glance.theme.DISC } }) { mut v =>
-            count_ring(cd, now_ns, glance.theme.DISC, 9.0, 52.0, mut v)
-        }
-        let hint = v.style(glance.theme.pill(24.0))
-        v.row("hint", ui.Box { style: hint, w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
-            text(mut v, "label", "Press Esc to cancel", glance.theme.font_medium(11.5), glance.theme.text())
+    v.row("countdown", ui.Box { style: layer, w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { top: f.below_bar(), right: BAR_RIGHT } }) { mut v =>
+        let size = badge_size(f)
+        let edge = size.h - 16.0
+        let glass = v.style(ui.Style { blocks_input: false, ..glance.theme.capsule(size.h) })
+        v.row("badge", ui.Box { style: glass, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, gap: if f.full { 12.0 } else { 9.0 }, align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
+            v.stack("ring", ui.Box { w: .Fixed { pt: edge }, h: .Fixed { pt: edge } }) { mut v =>
+                count_arc(cd, now_ns, edge, mut v)
+                v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    let numeral = v.style(numeral_style(edge * 0.5))
+                    v.text("numeral", "${cd.seconds_left(now_ns)}", numeral)
+                    v.describe_live_polite()
+                }
+            }
+            text(mut v, "hint", if f.full { "Esc to cancel" } else { "Esc" }, glance.theme.font_medium(12.5), glance.theme.white(0.84))
         }
     }
 }
@@ -402,18 +408,24 @@ fn camera_name(s: glance.AppState) -> str {
     if s.status.is_live() { "Demo" } else { "No camera" }
 }
 
-fn top_bar(s: glance.AppState, f: Frame, opacity: f32, mut v: ui.View<glance.Msg>) {
+fn badges(s: glance.AppState, f: Frame, mut v: ui.View<glance.Msg>) {
+    if !s.mirrored { status_pill(mut v, "true_view", "As Others See You", "", true, .Amber, .ToggleMirror) }
+    if s.frozen { status_pill(mut v, "frozen", "Frozen", "snowflake", f.full, .Ice, .ToggleFreeze) }
+    if s.pinned { status_pill(mut v, "pinned", "Pinned", "pin.fill", f.full, .Quiet, .TogglePin) }
+    if s.zoom > 1.01 { status_pill(mut v, "zoom", zoom_label(s.zoom), "", true, .Quiet, .SetZoom { zoom: glance.ZOOM_MIN }) }
+}
+
+/// The badges, or for as long as it shows a toast in their place, and the camera capsule.
+fn top_bar(s: glance.AppState, said: Option<PlacedToast>, f: Frame, opacity: f32, mut v: ui.View<glance.Msg>) {
     let layer = v.style(ui.Style { opacity, ..glance.theme.pass_through() })
-    // The left pad clears the window's close, minimise and zoom buttons.
-    let pad = ui.Insets { left: 84.0, top: f.top, right: 16.0 }
+    let pad = ui.Insets { left: BAR_LEFT, top: f.top, right: BAR_RIGHT }
     v.row("top_layer", ui.Box { style: layer, w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad }) { mut v =>
-        v.row("badges", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            if !s.mirrored { status_pill(mut v, "true_view", "As Others See You", "", true, .Amber, .ToggleMirror) }
-            if s.frozen { status_pill(mut v, "frozen", "Frozen", "snowflake", f.full, .Ice, .ToggleFreeze) }
-            if s.pinned { status_pill(mut v, "pinned", "Pinned", "pin.fill", f.full, .Quiet, .TogglePin) }
-            if s.zoom > 1.01 { status_pill(mut v, "zoom", zoom_label(s.zoom), "", true, .Quiet, .SetZoom { zoom: glance.ZOOM_MIN }) }
+        if said is .Some(p) && p.in_bar {
+            v.row("said", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center }) { mut v => toast(p, mut v) }
+        } else {
+            v.row("badges", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v => badges(s, f, mut v) }
         }
-        let h = if f.full { glance.theme.TOOL } else { 32.0 }
+        let h = f.bar_h
         let capsule = v.style(glance.theme.capsule(h))
         v.row("capsule", ui.Box { style: capsule, w: .Hug, h: .Fixed { pt: h }, gap: 2.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             let inner = h - 8.0
@@ -435,26 +447,72 @@ fn top_bar(s: glance.AppState, f: Frame, opacity: f32, mut v: ui.View<glance.Msg
 
 // ---- Layer 3: the toast ----
 
-/// `beside` a popover in a small window it moves up, level with the window's buttons, to clear the card.
-fn toast(t: glance.Toast, beside: bool, f: Frame, mut v: ui.View<glance.Msg>) {
-    let (icon, rgb) = match t.kind {
+/// A toast, and where it goes: under the top bar, or `in_bar` where that would cover something.
+struct PlacedToast {
+    message: str
+    kind: glance.ToastKind
+    in_bar: bool
+}
+
+fn toast_font() -> ui.Font { glance.theme.font_medium(12.5) }
+
+/// What a toast is wider than its words: the symbol, the gap after it and the ends.
+const TOAST_EXTRA: f32 = 16.0 + 7.0 + 13.0 * 2.0
+/// The words that fit beside the narrow camera capsule in the smallest window.
+const BAR_TOAST_WORDS: f32 = glance.WINDOW_MIN_W - BAR_LEFT - BAR_RIGHT - 8.0 - 68.0 - TOAST_EXTRA
+
+fn place_toast(t: glance.Toast, s: glance.AppState, sheet_open: bool, f: Frame, mut v: ui.View<glance.Msg>) -> PlacedToast {
+    let message = shorten(t.message, 48)
+    let half = (v.measure_text(message, toast_font()) + TOAST_EXTRA) * 0.5
+    // A sheet hides the top bar, and nothing else is open then.
+    let in_bar = !sheet_open && toast_covers(half, s, f)
+    let keep = message.len()
+    while in_bar && keep > 1 && v.measure_text(message, toast_font()) > BAR_TOAST_WORDS {
+        keep -= 1
+        message = shorten(t.message, keep)
+    }
+    PlacedToast { message, kind: t.kind, in_bar }
+}
+
+/// Whether a toast under the top bar, reaching `half` to each side of the middle, would cover the open
+/// card or the countdown.
+fn toast_covers(half: f32, s: glance.AppState, f: Frame) -> bool {
+    let bottom = f.below_bar() + glance.theme.TOAST_H + 8.0
+    let right = f.w * 0.5 + half + 8.0
+    if s.countdown.is_some() && badge_clear(s, f) && right > f.w - BAR_RIGHT - badge_size(f).w { return true }
+    let rows = glance.theme.CARD_PAD * 2.0 + glance.theme.CHIP_H
+    let row = glance.theme.CARD_GAP + glance.theme.CHIP_H
+    match s.popover {
+        .None => notice(s.status).is_some() && f.h < SHORT_H
+        .Camera => right > f.w - BAR_RIGHT - CAMERA_CARD_W
+        .Timer => bottom > f.h - f.above_dock() - rows - if edits_timer(s) { glance.theme.CARD_GAP + glance.theme.STEPPER_TOP + glance.theme.STEPPER_H } else { 0.0 }
+        // Zoom and four more rows, and one for the window where the dock has no pin.
+        .Tools => bottom > f.h - f.above_dock() - rows - row * if f.full { 4.0 } else { 5.0 }
+    }
+}
+
+fn toast_layer(p: PlacedToast, f: Frame, mut v: ui.View<glance.Msg>) {
+    let layer = v.style(glance.theme.pass_through())
+    v.col("toast_layer", ui.Box { style: layer, w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { top: f.below_bar() } }) { mut v => toast(p, mut v) }
+}
+
+fn toast(p: PlacedToast, mut v: ui.View<glance.Msg>) {
+    let (icon, rgb) = match p.kind {
         .Info => ("info.circle.fill", glance.theme.ICE_RGB)
         .Success => ("checkmark.circle.fill", glance.theme.GREEN_RGB)
         .Failure => ("exclamationmark.triangle.fill", glance.theme.AMBER_RGB)
     }
-    let layer = v.style(glance.theme.pass_through())
-    v.col("toast_layer", ui.Box { style: layer, w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { top: if beside { 8.0 } else { f.top + 44.0 } } }) { mut v =>
-        let pill = v.style(ui.Style {
-            overlay: true, blocks_input: false, fade_enter: true
-            bg: .Some(ui.Color.from_rgb(glance.theme.PANEL_RGB, 0.90))
-            shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.28
-            ..glance.theme.pill(32.0)
-        })
-        v.row("toast", ui.Box { style: pill, w: .Hug, h: .Fixed { pt: 32.0 }, gap: 7.0, align: .Center, pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
-            symbol(mut v, icon, 12.0, ui.Color.from_rgb(rgb, 1.0))
-            text(mut v, "message", shorten(t.message, 48), glance.theme.font_medium(12.5), glance.theme.text())
-            v.describe_live_polite()
-        }
+    let h = glance.theme.TOAST_H
+    let pill = v.style(ui.Style {
+        overlay: true, blocks_input: false, fade_enter: true
+        bg: .Some(ui.Color.from_rgb(glance.theme.PANEL_RGB, 0.90))
+        shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.28
+        ..glance.theme.pill(h)
+    })
+    v.row("toast", ui.Box { style: pill, w: .Hug, h: .Fixed { pt: h }, gap: 7.0, align: .Center, pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
+        symbol(mut v, icon, 12.0, ui.Color.from_rgb(rgb, 1.0))
+        text(mut v, "message", p.message, toast_font(), glance.theme.text())
+        v.describe_live_polite()
     }
 }
 
@@ -471,7 +529,7 @@ fn dock(s: glance.AppState, f: Frame, opacity: f32, mut v: ui.View<glance.Msg>) 
                 if f.full { v.row("picture", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v => picture_tools(s, mut v) } }
                 mirror(s.mirrored, mut v)
             }
-            shutter(s, mut v)
+            shutter(s, f, mut v)
             v.row("right", ui.Box { w: side, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
                 timer(s, f, mut v)
                 v.row("tools", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v => tools(s, f, mut v) }
@@ -526,33 +584,36 @@ fn mirror(mirrored: bool, mut v: ui.View<glance.Msg>) {
     }
 }
 
-/// White ring and disc; the disc closes into a red stop square while a countdown runs.
-fn shutter(s: glance.AppState, mut v: ui.View<glance.Msg>) {
+/// White ring and disc. While a countdown runs, the disc gives way to the seconds left and the ring to
+/// how far it is.
+fn shutter(s: glance.AppState, f: Frame, mut v: ui.View<glance.Msg>) {
     let counting = s.countdown.is_some()
-    let stop = v.spring("shutter_stop", if counting { 1.0 } else { 0.0 }, motion.MORPH)
+    let t = std.num.clamp<f32>(v.spring("shutter_count", if counting { 1.0 } else { 0.0 }, motion.MORPH), 0.0, 1.0)
     let edge = glance.theme.SHUTTER
-    let rest = glance.theme.SHUTTER_CORE
-    let core = rest + (glance.theme.SHUTTER_STOP - rest) * stop
-    let t = std.num.clamp<f32>(stop, 0.0, 1.0)
+    let core = glance.theme.SHUTTER_CORE
     let ready = counting || s.status.is_live()
-    let fill = ui.Color.mix_srgb(glance.theme.white(1.0), glance.theme.crimson(), t)
+    let glow = ui.Color.from_rgb(glance.theme.CRIMSON_RGB, 0.20)
     let st = v.style(ui.Style { opacity: if ready { 1.0 } else { 0.38 } })
     v.stack("shutter", ui.Box { style: st, w: .Fixed { pt: edge }, h: .Fixed { pt: edge } }) { mut v =>
         let target = v.style(ui.Style {
             font: ui.Font.aligned(0.0, 0, .Center), pad: ui.Insets.zero(), radius: edge * 0.5
-            border_w: 2.5, border: .Some(glance.theme.white(1.0))
+            border_w: 2.5, border: .Some(glance.theme.white(1.0 - t))
             bg: .Some(ui.Color.clear()), hover_bg: .Some(glance.theme.white(0.10)), pressed_bg: .Some(glance.theme.white(0.22))
         })
         v.button_box("action", if counting { "Cancel countdown" } else { "Take photo" }, .Fill, .Fill, target, .Shutter)
         v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.decorative()
-            let disc = v.style(ui.Style {
-                bg: .Some(fill)
-                radius: core * 0.5 * (1.0 - t) + 6.0 * t
-                shadow_blur: 16.0 * t, shadow_alpha: 0.35 * t
-            })
-            v.rect("core", ui.Box { style: disc, w: .Fixed { pt: core }, h: .Fixed { pt: core } })
+            // The badge speaks the seconds, unless there is none.
+            if !counting || badge_clear(s, f) { v.decorative() }
+            let disc = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(glance.theme.white(1.0), glow, t)), radius: core * 0.5 })
+            v.row("core", ui.Box { style: disc, w: .Fixed { pt: core }, h: .Fixed { pt: core }, align: .Center, justify: .Center }) { mut v =>
+                if s.countdown is .Some(cd) {
+                    let numeral = v.style(ui.Style { opacity: t, ..numeral_style(22.0) })
+                    v.text("numeral", "${cd.seconds_left(s.now_ns)}", numeral)
+                    if !badge_clear(s, f) { v.describe_live_polite() }
+                }
+            }
         }
+        if s.countdown is .Some(cd) { count_arc(cd, s.now_ns, edge, mut v) }
     }
 }
 
@@ -599,18 +660,21 @@ enum Anchor { DockCentre, DockEnd, TopEnd }
 
 fn popover(f: Frame, at: Anchor, width: ui.Sizing, mut v: ui.View<glance.Msg>, body: (mut ui.View<glance.Msg>) -> ()) {
     let layer = v.style(glance.theme.pass_through())
-    let pad = if at is .TopEnd { ui.Insets { top: f.top + glance.theme.TOOL + 8.0 } } else { ui.Insets { bottom: f.above_dock() } }
+    let pad = if at is .TopEnd { ui.Insets { top: f.below_bar() } } else { ui.Insets { bottom: f.above_dock() } }
     v.col("popover", ui.Box { style: layer, w: .Fill, h: .Fill, align: .Center, justify: if at is .TopEnd { .Start } else { .End }, pad }) { mut v =>
-        let span: f32 = if at is .TopEnd { f.w - 32.0 } else { f.dock_w }
+        let span: f32 = if at is .TopEnd { f.w - BAR_RIGHT * 2.0 } else { f.dock_w }
         v.row("anchor", ui.Box { w: .Fixed { pt: span }, h: .Hug, justify: if at is .DockCentre { .Center } else { .End } }) { mut v =>
             let card = v.style(ui.Style { fade_enter: true, ..glance.theme.card() })
-            v.col("card", ui.Box { style: card, w: width, h: .Hug, gap: 6.0, pad: ui.Insets.all(12.0) }) { mut v => body(mut v) }
+            v.col("card", ui.Box { style: card, w: width, h: .Hug, gap: glance.theme.CARD_GAP, pad: ui.Insets.all(glance.theme.CARD_PAD) }) { mut v => body(mut v) }
         }
     }
 }
 
+/// Whether the timer popover shows the custom timer's stepper.
+fn edits_timer(s: glance.AppState) -> bool { s.timer_draft.editing || s.timer is .Custom }
+
 fn timer_popover(s: glance.AppState, f: Frame, mut v: ui.View<glance.Msg>) {
-    let custom = s.timer_draft.editing || s.timer is .Custom
+    let custom = edits_timer(s)
     popover(f, .DockCentre, .Hug, mut v) { mut v =>
         v.row("presets", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
             for preset in TIMER_CHIPS {
@@ -623,8 +687,8 @@ fn timer_popover(s: glance.AppState, f: Frame, mut v: ui.View<glance.Msg>) {
 }
 
 fn stepper(draft: glance.TimerDraft, mut v: ui.View<glance.Msg>) {
-    let h: f32 = 32.0
-    v.row("custom", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets { top: 4.0 } }) { mut v =>
+    let h = glance.theme.STEPPER_H
+    v.row("custom", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets { top: glance.theme.STEPPER_TOP } }) { mut v =>
         control(mut v, "less", "One second less", .Fixed { pt: h }, h, 0.0, glance.theme.control(.Raised, h * 0.5), .CustomTimerStep { delta: -1 }) { mut v =>
             symbol(mut v, "minus", 12.0, glance.theme.text())
         }
@@ -649,6 +713,7 @@ fn stepper(draft: glance.TimerDraft, mut v: ui.View<glance.Msg>) {
 }
 
 const CAMERA_ROW_H: f32 = 32.0
+const CAMERA_CARD_W: f32 = 268.0
 
 fn camera_row(mut v: ui.View<glance.Msg>, key: str, label: str, icon: str, move msg: glance.Msg) {
     control(mut v, key, label, .Fill, CAMERA_ROW_H, 0.0, glance.theme.control(.Quiet, 9.0), move msg) { mut v =>
@@ -673,7 +738,7 @@ fn camera_rows(s: glance.AppState, mut v: ui.View<glance.Msg>) {
 }
 
 fn camera_popover(s: glance.AppState, f: Frame, mut v: ui.View<glance.Msg>) {
-    popover(f, .TopEnd, .Fixed { pt: 268.0 }, mut v) { mut v =>
+    popover(f, .TopEnd, .Fixed { pt: CAMERA_CARD_W }, mut v) { mut v =>
         if s.devices.is_empty() {
             v.row("none", ui.Box { h: .Fixed { pt: CAMERA_ROW_H }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                 text(mut v, "label", if s.status.is_live() { "Showing the demo picture" } else { "No cameras found" }, glance.theme.font(12.5), glance.theme.text_muted())
@@ -895,10 +960,13 @@ fn notice(status: glance.CameraStatus) -> Option<Notice> {
     }
 }
 
+/// Below this height a status card needs all the room between the top bar and the dock.
+const SHORT_H: f32 = 480.0
+
 fn status_card(status: glance.CameraStatus, f: Frame, mut v: ui.View<glance.Msg>) {
     let .Some(n) = notice(status) else { return }
     let layer = v.style(glance.theme.pass_through())
-    let pad = if f.h < 480.0 { ui.Insets { top: f.top + 32.0, bottom: f.above_dock() - 8.0 } } else { ui.Insets.zero() }
+    let pad = if f.h < SHORT_H { ui.Insets { top: f.top + 32.0, bottom: f.above_dock() - 8.0 } } else { ui.Insets.zero() }
     v.row("status", ui.Box { style: layer, w: .Fill, h: .Fill, align: .Center, justify: .Center, pad }) { mut v =>
         let card = v.style(glance.theme.card())
         v.col("card", ui.Box { style: card, w: .Fixed { pt: 320.0 }, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(24.0, 18.0) }) { mut v =>

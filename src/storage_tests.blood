@@ -64,11 +64,11 @@ test "running out of names fails instead of replacing a photo" {
 }
 
 /// Another Glance that takes each second's first two names at the worst moment: after any look at what
-/// is there, and just before this one creates its file.
+/// is there, and just before this one names its file.
 layer RivalFs: std.sys.Fs needs { std.sys.Fs } {
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         rival_saves()?
-        std.sys.Fs.open(path, how)?
+        std.sys.Fs.link_os(from, to)?
     }
     fn exists(path: str) -> bool fails { std.sys.IoError } {
         let found = std.sys.Fs.exists(path)?
@@ -102,6 +102,82 @@ test "a photo that can't be written leaves nothing behind" {
         let kind: Option<std.sys.IoKind> = try { let _ = save_photo_png(DIR, "X", png(), 1, 1)?; .None } catch { e => .Some(e.kind) }
         assert kind == .Some(.Other { code: std.os.ENOSPC })
         assert std.sys.Fs.list(DIR)?.is_empty()
+    }
+}
+
+/// Looks at the folder at every step of writing: nobody may ever see a photo that is not whole.
+layer WatchedFs: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        assert_all_hidden()?
+        std.sys.Fs.write_all(fd, bytes)?
+        assert_all_hidden()?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        assert_all_hidden()?
+    }
+    ..
+}
+
+fn assert_all_hidden() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = std.sys.Fs.list(DIR)?
+    assert files.len() == 1 && files[0].name.starts_with(HIDDEN_PREFIX)
+}
+
+test "a photo gets its name only once it is whole" {
+    provide { std.sys.MemFs, WatchedFs } {
+        let p = save_photo_png(DIR, "X", png(), 1, 1)?
+        let files = std.sys.Fs.list(DIR)?
+        assert files.len() == 1 && files[0].name == "Glance-X.png"
+        assert std.sys.Fs.read(p.path)? == png()
+    }
+}
+
+/// A disk that refuses to name the finished file, with `CODE`.
+layer LinklessFs(code: i32): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(code, to.display_safe()) }
+    ..
+}
+
+test "a photo that can't be named leaves nothing behind" {
+    provide { std.sys.MemFs, LinklessFs(std.os.EACCES) } {
+        let kind: Option<std.sys.IoKind> = try { let _ = save_photo_png(DIR, "X", png(), 1, 1)?; .None } catch { e => .Some(e.kind) }
+        assert kind == .Some(.Denied)
+        assert std.sys.Fs.list(DIR)?.is_empty()
+    }
+}
+
+test "a disk without hard links still keeps every photo" {
+    provide { std.sys.MemFs, LinklessFs(std.os.ENOTSUP) } {
+        for want in ["Glance-X.png", "Glance-X-2.png"] {
+            assert save_photo_png(DIR, "X", std.bytes.of_str(want), 1, 1)?.file_name == want
+            assert std.sys.Fs.read_text("$DIR/$want")? == want
+        }
+        assert std.sys.Fs.list(DIR)?.len() == 2
+    }
+}
+
+test "a leftover of a Glance that was cut short is no obstacle" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(DIR)?
+        // MemFs always gives the same seed, so this is the first name tried.
+        std.sys.Fs.write("$DIR/${HIDDEN_PREFIX}0-0-0", [1])?
+        let p = save_photo_png(DIR, "X", png(), 1, 1)?
+        assert std.sys.Fs.read(p.path)? == png()
+        assert std.sys.Fs.read("$DIR/${HIDDEN_PREFIX}0-0-0")? == [1]
+        assert std.sys.Fs.list(DIR)?.len() == 2
+    }
+}
+
+test "the Mac's own disk names photos in one step too" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "glance-test-${std.sys.Fs.temp_seed("").1}")
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        for want in ["Glance-X.png", "Glance-X-2.png", "Glance-X-3.png"] {
+            let p = save_photo_png(dir, "X", std.bytes.of_str(want), 1, 1)?
+            assert p.file_name == want && std.sys.Fs.read_text(p.path)? == want
+        }
+        assert std.sys.Fs.list(dir)?.len() == 3
     }
 }
 

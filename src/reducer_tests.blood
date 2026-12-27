@@ -28,7 +28,12 @@ fn toast_text(s: glance.AppState) -> str { if s.toast is .Some(t) { t.message.cl
 
 fn aligned() -> glance.SideEffect { .Haptic { kind: ui.HAPTIC_ALIGNMENT } }
 fn level() -> glance.SideEffect { .Haptic { kind: ui.HAPTIC_LEVEL_CHANGE } }
-fn shot() -> Vec<glance.SideEffect> { [.Haptic { kind: ui.HAPTIC_GENERIC }, .PlayShutter, .CapturePhoto { epoch: EPOCH }] }
+fn shot() -> Vec<glance.SideEffect> { [.Haptic { kind: ui.HAPTIC_GENERIC }, .PlayShutter, photo_of(EPOCH)] }
+
+/// The photo asked for in the state of `live()`.
+fn photo_of(epoch: u64) -> glance.SideEffect {
+    .CapturePhoto { epoch, aspect: .Fill, view_w: glance.WINDOW_W, view_h: glance.WINDOW_H }
+}
 
 fn takes_photo(work: Vec<glance.SideEffect>) -> bool {
     for effect in work { if effect is .CapturePhoto { return true } }
@@ -124,7 +129,7 @@ test "mute silences the shutter and the ticks but not the haptics" {
     s.timer = .Sec3
     assert send(mut s, .Shutter) == [aligned()]
     assert at(mut s, 1000) == [aligned()]
-    assert at(mut s, 3000) == [.Haptic { kind: ui.HAPTIC_GENERIC }, .CapturePhoto { epoch: EPOCH }]
+    assert at(mut s, 3000) == [.Haptic { kind: ui.HAPTIC_GENERIC }, photo_of(EPOCH)]
     let _ = send(mut s, .ToggleMute)
     assert !s.muted && toast_text(s) == "Sound on"
 }
@@ -141,6 +146,41 @@ test "the cancel button, the shutter and Escape each cancel a countdown" {
     let idle = live()
     assert send(mut idle, .CancelCountdown).is_empty()
     assert idle.toast.is_none()
+}
+
+test "choosing another length ends the countdown under way" {
+    let presets: Vec<glance.TimerPreset> = [.Off, .Sec3, .Sec5, .Sec7, .Sec10, .Custom { secs: 42 }]
+    for preset in presets {
+        let s = counting(.Sec10)
+        let _ = at(mut s, 1500)
+        assert send(mut s, .SetTimer { preset }) == [aligned()]
+        assert s.countdown.is_none() && !s.capturing && s.timer == preset
+        assert toast_text(s) == if preset is .Off { "Instant capture" } else { "Timer: ${preset.label()}" }
+        // Neither the old length nor the new one goes off by itself.
+        for ms in [4500u64, 10_000, 60_000] { assert !takes_photo(at(mut s, ms)) }
+        assert s.countdown.is_none() && s.last_photo.is_none() && s.flash_started_ns.is_none()
+    }
+    let s = counting(.Sec10)
+    s.timer_draft = glance.TimerDraft { editing: true, text: "20", secs: 20 }
+    let _ = send(mut s, .CommitCustomTimer)
+    assert s.timer == .Custom { secs: 20 } && !takes_photo(at(mut s, 10_000))
+}
+
+test "a photo has the framing of its shutter, whatever comes before it is taken" {
+    let s = live()
+    let _ = send(mut s, .Resized { w: 480.0, h: 360.0 })
+    update(mut s, .Shutter)
+    update(mut s, .ToggleAspect)
+    update(mut s, .Resized { w: 820.0, h: 360.0 })
+    assert s.aspect == .Fit && s.view_w == 820.0
+    assert take_effects(mut s).contains(.CapturePhoto { epoch: EPOCH, aspect: .Fill, view_w: 480.0, view_h: 360.0 })
+
+    // A timed one has the framing of the moment it is due.
+    s = counting(.Sec3)
+    let _ = send(mut s, .ToggleAspect)
+    update(mut s, .Tick { now_ns: T0 + 3 * glance.NS_PER_SEC })
+    update(mut s, .ToggleAspect)
+    assert take_effects(mut s).contains(.CapturePhoto { epoch: EPOCH, aspect: .Fit, view_w: glance.WINDOW_W, view_h: glance.WINDOW_H })
 }
 
 test "time never runs backwards" {
@@ -362,7 +402,7 @@ test "a new camera has no picture until it delivers one" {
     let _ = send(mut s, .CameraStatusChanged { status: .Live })
     assert !s.can_shoot() && !takes_photo(send(mut s, .Shutter))
     let _ = send(mut s, .FeedUploaded { width: 640, height: 480, epoch: 9 })
-    assert send(mut s, .Shutter).contains(.CapturePhoto { epoch: 9 })
+    assert send(mut s, .Shutter).contains(photo_of(9))
 }
 
 test "choosing the camera in use changes nothing" {
@@ -413,6 +453,53 @@ test "a disconnect takes back a photo that is waiting, with its sound and flash"
     let s = due()
     update(mut s, .CameraStatusChanged { status: .Live })
     assert takes_photo(take_effects(mut s))
+}
+
+fn frame(epoch: u64) -> glance.Msg { .FeedUploaded { width: 640, height: 480, epoch } }
+
+test "a picture from another epoch ends the countdown that began before it" {
+    let s = counting(.Sec5)
+    assert s.countdown is .Some(cd) && cd.epoch == EPOCH
+    // More of the same camera is no news.
+    assert send(mut s, frame(EPOCH)).is_empty() && s.countdown.is_some()
+    // It went and came back unseen: the status was `.Live` all along.
+    assert send(mut s, frame(EPOCH + 1)) == [aligned()]
+    assert s.status.is_live() && s.countdown.is_none() && !s.capturing && toast_text(s) == "Timer cancelled"
+    assert !takes_photo(at(mut s, 5000)) && !takes_photo(at(mut s, 60_000))
+    // A new one is of the new camera.
+    assert s.can_shoot()
+    let _ = send(mut s, .Shutter)
+    assert s.countdown is .Some(cd) && cd.epoch == EPOCH + 1
+    assert takes_photo(at(mut s, 65_000))
+}
+
+test "a picture from another epoch takes back a waiting photo and a freeze" {
+    let s = due()
+    update(mut s, frame(EPOCH + 1))
+    let work = take_effects(mut s)
+    assert !takes_photo(work) && !work.contains(.PlayShutter)
+    assert !s.capturing && s.flash_started_ns.is_none() && s.feed_epoch == EPOCH + 1
+
+    s = live()
+    let _ = send(mut s, .ToggleFreeze)
+    assert send(mut s, frame(EPOCH + 1)) == [.SetFrozen { on: false }]
+    assert !s.frozen
+}
+
+test "the first picture of all changes nothing else" {
+    let s = glance.AppState { status: .Live, ..glance.AppState.new(T0) }
+    assert send(mut s, frame(EPOCH)).is_empty()
+    assert s.can_shoot() && s.toast.is_none()
+}
+
+test "a countdown of another epoch never goes off" {
+    // Whatever way it got there.
+    for ms in [100u64, 3000, 9000] {
+        let s = counting(.Sec3)
+        s.feed_epoch = EPOCH + 1
+        assert at(mut s, ms) == [aligned()]
+        assert s.countdown.is_none() && !s.capturing
+    }
 }
 
 test "switching cameras takes back a photo that is waiting" {
@@ -681,7 +768,7 @@ test "no sequence of messages breaks the state" (seed: u64, mut random: std.Tape
         assert s.status.is_live() || !takes_photo(work) && !s.can_shoot()
         if s.countdown.is_some() { assert s.popover == .None && !s.shortcuts_open && !s.preview_open }
         assert s.timer_draft.editing || s.timer_draft.text == "${s.timer_draft.secs}"
-        if s.countdown is .Some(c) { assert s.status.is_live() && !s.capturing && !c.is_due(s.now_ns) }
+        if s.countdown is .Some(c) { assert c.epoch == s.feed_epoch && s.status.is_live() && !s.capturing && !c.is_due(s.now_ns) }
         assert !s.timer_draft.editing || s.popover == .Timer
         assert !s.shortcuts_open || s.popover == .None
         assert !takes_photo(work) || s.capturing

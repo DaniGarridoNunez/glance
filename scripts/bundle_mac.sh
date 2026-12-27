@@ -7,15 +7,31 @@ BLOOD="$(command -v blood || echo "$HOME/.blood/bin/blood")"
 [ -x "$BLOOD" ] || { echo "error: blood not found; install it or put it on PATH" >&2; exit 1; }
 
 APP=dist/Glance.app
-mkdir -p build
+mkdir -p build dist
+
+# Each run works in directories of its own, so that two at once cannot mix, and removes only those.
+# The app is staged in dist/, because only on the same disk can it trade places with the old one.
+BUILD_TMP=
+STAGE_DIR=
+cleanup() {
+    [ -z "$BUILD_TMP" ] || rm -rf "$BUILD_TMP"
+    [ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+BUILD_TMP="$(mktemp -d "$PWD/build/.bundle.XXXXXX")"
+STAGE_DIR="$(mktemp -d "$PWD/dist/.Glance.staging.XXXXXX")"
 
 echo "==> Building"
-"$BLOOD" build glance.main --release -o build/Glance
+# Blood drops a build when another of the same source starts, so runs take turns here. The lock goes with
+# the process that holds it; only its empty file stays.
+lockf -k build/.bundle.lock "$BLOOD" build glance.main --release -o "$BUILD_TMP/Glance"
 
 echo "==> Drawing the icon"
-rm -rf build/Glance.iconset
-mkdir -p build/Glance.iconset
-cat > build/icon.swift <<'SWIFT'
+mkdir "$BUILD_TMP/Glance.iconset"
+cat > "$BUILD_TMP/icon.swift" <<'SWIFT'
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -147,19 +163,16 @@ for points in [16, 32, 128, 256, 512] {
     }
 }
 SWIFT
-swift build/icon.swift build/Glance.iconset
-iconutil -c icns build/Glance.iconset -o build/Glance.icns
+swift "$BUILD_TMP/icon.swift" "$BUILD_TMP/Glance.iconset"
+iconutil -c icns "$BUILD_TMP/Glance.iconset" -o "$BUILD_TMP/Glance.icns"
 
-# Built and checked beside the app, so that a failure leaves the last good one alone. On the same disk,
-# because only there can the two trade places.
-STAGED=dist/.Glance.app.staging
-trap 'rm -rf "$STAGED"' EXIT
+# Built and checked beside the app, so that a failure leaves the last good one alone.
+STAGED="$STAGE_DIR/Glance.app"
 
 echo "==> Assembling"
-rm -rf "$STAGED"
 mkdir -p "$STAGED/Contents/MacOS" "$STAGED/Contents/Resources"
-cp build/Glance "$STAGED/Contents/MacOS/Glance"
-cp build/Glance.icns "$STAGED/Contents/Resources/Glance.icns"
+cp "$BUILD_TMP/Glance" "$STAGED/Contents/MacOS/Glance"
+cp "$BUILD_TMP/Glance.icns" "$STAGED/Contents/Resources/Glance.icns"
 cp assets/Info.plist "$STAGED/Contents/Info.plist"
 plutil -lint "$STAGED/Contents/Info.plist"
 
@@ -168,20 +181,24 @@ codesign --force --deep --sign - "$STAGED"
 codesign --verify --deep --strict "$STAGED"
 
 echo "==> Replacing $APP"
-if [ -e "$APP" ]; then
-    # One step: at no moment is there no app, or half of one. The old one ends up in $STAGED.
-    cat > build/swap.swift <<'SWIFT'
+# One step: at no moment is there no app, or half of one. The old one, if any, ends up in $STAGE_DIR.
+# Another run may put its app there or trade it at any time, so each way is tried until one holds.
+cat > "$BUILD_TMP/install.swift" <<'SWIFT'
 import Darwin
 
-let paths = CommandLine.arguments
-guard renamex_np(paths[1], paths[2], UInt32(RENAME_SWAP)) == 0 else {
-    perror("swapping \(paths[1]) and \(paths[2])")
-    exit(1)
+let (staged, app) = (CommandLine.arguments[1], CommandLine.arguments[2])
+for _ in 0..<100 {
+    if renamex_np(staged, app, UInt32(RENAME_SWAP)) == 0 { exit(0) }
+    guard errno == ENOENT else { break }
+    if renamex_np(staged, app, UInt32(RENAME_EXCL)) == 0 { exit(0) }
+    guard errno == EEXIST else { break }
 }
+perror("installing \(app)")
+exit(1)
 SWIFT
-    swift build/swap.swift "$STAGED" "$APP"
-else
-    mv "$STAGED" "$APP"
-fi
+swift "$BUILD_TMP/install.swift" "$STAGED" "$APP"
 codesign --verify --deep --strict "$APP"
+
+# The bare binary, for headless renders.
+mv -f "$BUILD_TMP/Glance" build/Glance
 echo "OK: $APP"

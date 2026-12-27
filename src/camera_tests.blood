@@ -386,10 +386,11 @@ test "the demo cameras can be listed and switched" {
     provide { CameraSys } {
         let cam = demo_cam()
         defer CameraSys.destroy(cam)
-        assert CameraSys.device_count(cam) == 2 && CameraSys.refresh_devices(cam) == 2
-        assert active_id(cam) == "demo-0"
-        assert device_id(cam, 0) == "demo-0" && device_id(cam, 1) == "demo-1"
-        assert device_name(cam, 0) != "" && device_id(cam, 2) == ""
+        assert CameraSys.refresh_devices(cam) == 2
+        assert read_devices(cam) == DeviceList {
+            devices: [glance.CameraDevice { id: "demo-0", name: "Studio Camera" }, glance.CameraDevice { id: "demo-1", name: "Desk Camera" }]
+            active: .Some("demo-0")
+        }
         assert CameraSys.render_demo_frame(cam, 16, 16, 0) == OK
         assert CameraSys.set_frozen(cam, true) == OK
         let _ = CameraSys.drain_wake(cam)
@@ -398,14 +399,41 @@ test "the demo cameras can be listed and switched" {
         let not_text: Vec<u8> = [255, 254]
         assert CameraSys.select_device_by_id(cam, not_text) == ERR_NO_DEVICE
         assert CameraSys.select_device_by_id(cam, unknown[0..0]) == ERR_NO_DEVICE
-        assert active_id(cam) == "demo-0" && CameraSys.drain_wake(cam) == 0
+        assert read_devices(cam).active == .Some("demo-0") && CameraSys.drain_wake(cam) == 0
         assert CameraSys.select_device_by_id(cam, std.bytes.of_str("demo-1")) == OK
-        assert active_id(cam) == "demo-1"
+        assert read_devices(cam).active == .Some("demo-1")
         assert CameraSys.drain_wake(cam) == EVENT_DEVICES
         // Switching unfroze it.
         let before = CameraSys.frame_generation(cam)
         assert CameraSys.render_demo_frame(cam, 16, 16, 0) == OK
         assert CameraSys.frame_generation(cam) == before + 1
+    }
+}
+
+/// What the bridge would write for `devices`, with the one at `active` selected.
+priv fn pack_devices(devices: Vec<glance.CameraDevice>, active: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32(mut out, devices.len().to_u32())
+    push_u32(mut out, active)
+    for d in devices { for text in [d.id.clone(), d.name.clone()] {
+        push_u32(mut out, text.len().to_u32())
+        for byte in std.bytes.of_str(text) { out.push(byte) }
+    } }
+    out
+}
+
+priv fn push_u32(mut out: Vec<u8>, value: u32) { for i in 0..4u32 { out.push((value >> (8 * i) & 255).to_u8()) } }
+
+test "a packed list reads back, and a broken one is harmless" {
+    let devices: Vec<glance.CameraDevice> = [glance.CameraDevice { id: "a", name: "Cámara 摄像头" }, glance.CameraDevice { id: "", name: "" }, glance.CameraDevice { id: "c", name: "a\n\0b" }]
+    let packed = pack_devices(devices, 2)
+    assert unpack_devices(packed) == DeviceList { devices: devices.clone(), active: .Some("c") }
+    assert unpack_devices(pack_devices(devices, 0xFFFF_FFFF)).active.is_none()
+    assert unpack_devices([]) == DeviceList {}
+    for len in 0..packed.len() {
+        let cut = packed.clone()
+        cut.truncate(len)
+        let _ = unpack_devices(cut)
     }
 }
 
@@ -437,14 +465,14 @@ priv fn looks_like_stamp(text: Vec<u8>) -> bool {
 test "the live host runs the demo from open to close" {
     provide { CameraSys, CameraHost.Live } {
         assert CameraHost.status_snapshot() == .Error { message: "The camera is not open." }
-        assert CameraHost.wake_fd().is_none() && CameraHost.list_devices().len() == 0
+        assert CameraHost.wake_fd().is_none() && CameraHost.device_list() == DeviceList {}
         assert (try CameraHost.start()) == .Err(CameraError.Invalid)
 
         CameraHost.open(true)?
         assert CameraHost.wake_fd().is_some()
         assert CameraHost.permission_status() == .Authorized
         assert CameraHost.status_snapshot() == .Starting
-        assert CameraHost.list_devices().len() == 2 && CameraHost.active_device_id() == .Some("demo-0")
+        assert CameraHost.device_list().devices.len() == 2 && CameraHost.device_list().active == .Some("demo-0")
         let _ = CameraHost.drain_wake()
         CameraHost.request_permission()?
         CameraHost.start()?
@@ -473,7 +501,7 @@ test "the live host runs the demo from open to close" {
         assert pixels.len() == 128 * 72 * 4
 
         CameraHost.select_device_id("demo-1")?
-        assert CameraHost.active_device_id() == .Some("demo-1")
+        assert CameraHost.device_list().active == .Some("demo-1")
         assert (try CameraHost.select_device_id("demo-9")) == .Err(CameraError.NoDevice)
         assert CameraHost.frame_dims() == (0, 0)
         CameraHost.render_demo_frame(128, 72, 0)?
@@ -551,14 +579,14 @@ test "the fake host crops photos and refuses stale ones as the bridge does" {
 test "a camera is chosen by id, wherever it is in the list" {
     provide { CameraHost.Fake } {
         CameraHost.open(true)?
-        let seen = CameraHost.list_devices()
+        let seen = CameraHost.device_list().devices.clone()
         // Another camera is plugged in, ahead of the ones already seen.
         CameraFake.camera({ mut f => f.devices = [glance.CameraDevice { id: "new", name: "New" }, f.devices[1].clone(), f.devices[0].clone()] })
-        assert CameraHost.active_device_id() == .Some("fake-0")
+        assert CameraHost.device_list().active == .Some("fake-0")
         CameraHost.select_device_id(seen[1].id)?
-        assert CameraHost.active_device_id() == .Some("fake-1")
+        assert CameraHost.device_list().active == .Some("fake-1")
         CameraFake.camera({ mut f => f.devices = [f.devices[0].clone(), f.devices[2].clone()] })
-        assert CameraHost.active_device_id().is_none() && CameraHost.list_devices().len() == 2
+        assert CameraHost.device_list().active.is_none() && CameraHost.device_list().devices.len() == 2
         assert (try CameraHost.select_device_id(seen[1].id)) == .Err(CameraError.NoDevice)
     }
 }
@@ -570,6 +598,9 @@ test "the fake host can be steered into every state" {
         CameraFake.camera({ mut f => f.permission = .Denied })
         assert CameraHost.status_snapshot() == .PermissionDenied
         assert (try CameraHost.start()) == .Err(CameraError.NotAllowed)
+        // As with the real one, there are no photos of a camera that is not running.
+        CameraFake.camera({ mut f => { f.raw_w = 16; f.raw_h = 16 } })
+        assert (try CameraHost.capture_png(1, 0.0)).err() == .Some(CameraError.Stale)
         CameraFake.camera({ mut f => f.permission = .Restricted })
         assert CameraHost.status_snapshot() == .PermissionRestricted
         CameraFake.camera({ mut f => { f.permission = .Authorized; f.devices.clear(); f.active = .None } })
@@ -582,7 +613,7 @@ test "the fake host can be steered into every state" {
 
         CameraFake.camera({ mut f => { f.raw_w = 16; f.raw_h = 16; f.capture_error = .Some(CameraError.System { message: "Full." }) } })
         assert (try CameraHost.capture_png(1, 0.0)).err() == .Some(CameraError.System { message: "Full." })
-        CameraFake.camera({ mut f => { assert f.calls == ["open false", "start", "start", "capture_png"] } })
+        CameraFake.camera({ mut f => { assert f.calls == ["open false", "start", "capture_png", "start", "capture_png"] } })
         assert (try CameraHost.render_demo_frame(16, 16, 0)) == .Err(CameraError.Invalid)
     }
 }

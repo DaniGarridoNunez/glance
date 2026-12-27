@@ -9,8 +9,8 @@
 /// - `.DeletePhoto` leaves the photo in place until `glance.live` answers `.PhotoDeleted`, or
 ///   `.ShowToast` when the file could not be moved to the Trash.
 ///
-/// A photo is always of the camera that was on screen: `.CapturePhoto` carries its epoch, and losing or
-/// changing the camera takes back one that is still waiting.
+/// A photo is always of the camera that was on screen: a countdown and `.CapturePhoto` carry its epoch,
+/// and losing or changing the camera ends the one and takes back the other.
 namespace glance.reducer
 
 /// Seconds at the end of a countdown that tick.
@@ -22,6 +22,10 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
     match move msg {
         .Tick { now_ns } => tick(mut s, now_ns)
         .Activity => { s.last_activity_ns = s.now_ns }
+        .Resized { w, h } => {
+            s.view_w = w
+            s.view_h = h
+        }
 
         .Shutter => press_shutter(mut s)
         .CancelCountdown => cancel_countdown(mut s)
@@ -137,6 +141,7 @@ pub fn update(mut s: glance.AppState, move msg: glance.Msg) {
             if s.active_index().is_none() { s.active_device = .None }
         }
         .FeedUploaded { width, height, epoch } => {
+            if s.feed_epoch != 0 && epoch != s.feed_epoch { leave_epoch(mut s) }
             s.feed_w = width
             s.feed_h = height
             s.feed_epoch = epoch
@@ -203,6 +208,10 @@ fn tick(mut s: glance.AppState, now_ns: u64) {
     if s.flash_started_ns is .Some(at) && glance.elapsed_ns(at, s.now_ns) >= glance.FLASH_NS { s.flash_started_ns = .None }
 
     let .Some(cd) = s.countdown else { return }
+    if cd.epoch != s.feed_epoch {
+        cancel_countdown(mut s)
+        return
+    }
     if cd.is_due(s.now_ns) {
         s.countdown = .None
         capture(mut s)
@@ -232,7 +241,7 @@ fn press_shutter(mut s: glance.AppState) {
         return
     }
     // The first second is announced here, so `tick` starts from the one after.
-    s.countdown = .Some(glance.Countdown { last_tick_sec: secs.to_u64(), ..glance.Countdown.new(secs, s.now_ns) })
+    s.countdown = .Some(glance.Countdown { last_tick_sec: secs.to_u64(), ..glance.Countdown.new(secs, s.now_ns, s.feed_epoch) })
     if secs.to_u64() <= TICKING_SECS { announce_second(mut s) } else { haptic(mut s, ui.HAPTIC_ALIGNMENT) }
 }
 
@@ -241,7 +250,7 @@ fn capture(mut s: glance.AppState) {
     s.flash_started_ns = .Some(s.now_ns)
     haptic(mut s, ui.HAPTIC_GENERIC)
     if !s.muted { s.effects.push(.PlayShutter) }
-    s.effects.push(.CapturePhoto { epoch: s.feed_epoch })
+    s.effects.push(.CapturePhoto { epoch: s.feed_epoch, aspect: s.aspect, view_w: s.view_w, view_h: s.view_h })
 }
 
 /// Takes back a photo that has not been taken yet, with its flash and sound.
@@ -266,8 +275,10 @@ fn cancel_countdown(mut s: glance.AppState) {
 
 // ---- Timer ----
 
-/// Sets the timer and closes its popover.
+/// Sets the timer and closes its popover. Ends a countdown, whose length is no longer the one wanted; the
+/// toast about the new timer says enough.
 fn set_timer(mut s: glance.AppState, preset: glance.TimerPreset) {
+    s.countdown = .None
     s.timer = if preset is .Custom(n) { .Custom { secs: glance.clamp_custom_secs(n) } } else { preset }
     close_popover(mut s)
     haptic(mut s, ui.HAPTIC_ALIGNMENT)
@@ -371,6 +382,13 @@ fn set_status(mut s: glance.AppState, move status: glance.CameraStatus) {
     s.countdown = .None
     s.feed_w = 0
     s.feed_h = 0
+    uncapture(mut s)
+    thaw(mut s)
+}
+
+/// The camera went and came back between two looks at it, so it was never seen to be away.
+fn leave_epoch(mut s: glance.AppState) {
+    cancel_countdown(mut s)
     uncapture(mut s)
     thaw(mut s)
 }

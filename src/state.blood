@@ -88,10 +88,12 @@ pub struct Countdown {
     pub total_ns: u64
     /// The `seconds_left` last announced with a tick, so each second ticks once.
     pub last_tick_sec: u64
+    /// The camera epoch on screen when it began. It ends with that epoch, without a photo.
+    pub epoch: u64
 }
 
-pub fn Countdown.new(secs: u32, now_ns: u64) -> Countdown {
-    Countdown { started_ns: now_ns, total_ns: secs.to_u64() * NS_PER_SEC, last_tick_sec: 0 }
+pub fn Countdown.new(secs: u32, now_ns: u64, epoch: u64) -> Countdown {
+    Countdown { started_ns: now_ns, total_ns: secs.to_u64() * NS_PER_SEC, last_tick_sec: 0, epoch }
 }
 
 /// 0 when `started_ns` is still ahead.
@@ -260,6 +262,9 @@ pub fn Toast.is_expired(t: Toast, now_ns: u64) -> bool { elapsed_ns(t.started_ns
 
 pub struct AppState {
     pub now_ns: u64 = 0
+    /// The size of the window's inside, whose shape a photo has in `.Fill`.
+    pub view_w: f32 = WINDOW_W
+    pub view_h: f32 = WINDOW_H
 
     // Camera, as last reported by `glance.live`.
     pub status: CameraStatus = .Starting
@@ -353,6 +358,8 @@ pub enum Msg {
     Tick { now_ns: u64 }
     /// The pointer moved or a key was pressed: shows the HUD.
     Activity
+    /// The window's inside is now this large, in points.
+    Resized { w: f32, h: f32 }
 
     // Taking a photo.
     /// Space or Return. Cancels a running countdown; otherwise starts the timer, or shoots if off.
@@ -425,7 +432,8 @@ pub enum Msg {
     // Reports from `glance.live`.
     CameraStatusChanged { status: CameraStatus }
     DevicesChanged { devices: Vec<CameraDevice>, active: Option<str> }
-    /// New pixels, from camera epoch `epoch`, are in `FEED_SLOT`.
+    /// New pixels, from camera epoch `epoch`, are in `FEED_SLOT`. Another epoch than before means that the
+    /// camera was away, even if nothing else said so: it ends a countdown, a waiting photo and a freeze.
     FeedUploaded { width: u32, height: u32, epoch: u64 }
     /// The photo is on disk. The live picture stays; the thumbnail opens the preview.
     PhotoSaved { photo: CapturedPhoto, thumb: Option<Thumb> }
@@ -451,9 +459,11 @@ pub enum SideEffect {
     RetryCamera
     OpenPrivacySettings
 
-    /// Encode the picture of camera epoch `epoch` as the window shows it, write it and upload the
-    /// thumbnail; answer `.PhotoSaved` or `.PhotoFailed`. Taken back if the camera goes first.
-    CapturePhoto { epoch: u64 }
+    /// Encode the picture of camera epoch `epoch` as a window of `view_w` x `view_h` points shows it in
+    /// `aspect`, write it and upload the thumbnail; answer `.PhotoSaved` or `.PhotoFailed`. Everything
+    /// is as it was at the shutter, whatever changes before this is performed. Taken back if the
+    /// camera goes first.
+    CapturePhoto { epoch: u64, aspect: AspectMode, view_w: f32, view_h: f32 }
     /// Never pushed while muted.
     PlayShutter
     /// Never pushed while muted.

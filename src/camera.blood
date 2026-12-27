@@ -80,6 +80,14 @@ pub struct FrameInfo {
     pub epoch: u64
 }
 
+/// The cameras and the one in use, as they were at one moment.
+@derive(Eq, Show)
+pub struct DeviceList {
+    pub devices: Vec<glance.CameraDevice> = []
+    /// `.None` when the selected camera is not in `devices`.
+    pub active: Option<str> = .None
+}
+
 /// An encoded photo.
 pub struct Photo {
     pub png: Vec<u8>
@@ -123,9 +131,7 @@ pub service CameraHost {
     fn open_privacy_settings() -> bool
 
     /// The cached list, which `refresh_devices` and `CameraEvents.devices` change.
-    fn list_devices() -> Vec<glance.CameraDevice>
-    /// `.None` when the selected camera is not in the list.
-    fn active_device_id() -> Option<str>
+    fn device_list() -> DeviceList
     /// Selects the camera whose `CameraDevice.id` is `id`, wherever it is in the list by now, or
     /// fails with `.NoDevice`. Switches without a restart if running, and unfreezes. Another camera
     /// drops the picture, and the status is `.Starting` until it delivers its own.
@@ -149,7 +155,7 @@ pub service CameraHost {
 
     /// Encodes what `copy_frame_bgra` gives, cropped around its centre to `aspect` (width / height), or
     /// whole when `aspect` is 0. `epoch` is the `FrameInfo.epoch` of the picture on screen: fails with
-    /// `.Stale` when the camera has changed since.
+    /// `.Stale` when the camera has changed or was interrupted since.
     fn capture_png(epoch: u64, aspect: f32) -> Photo fails { CameraError }
     /// The last captured photo, scaled down to fit `max_edge`; the current picture before the first.
     fn copy_thumb_rgba(max_edge: u32) -> ThumbPixels fails { CameraError }
@@ -224,18 +230,7 @@ pub layer CameraHost.Live: CameraHost needs { CameraSys } {
     }
     fn open_privacy_settings() -> bool { CameraSys.open_privacy_settings() }
 
-    fn list_devices() -> Vec<glance.CameraDevice> {
-        let c = handle(cam)
-        let devices: Vec<glance.CameraDevice> = []
-        for i in 0..CameraSys.device_count(c) {
-            devices.push(glance.CameraDevice { id: device_id(c, i), name: device_name(c, i) })
-        }
-        devices
-    }
-    fn active_device_id() -> Option<str> {
-        let id = active_id(handle(cam))
-        if id.is_empty() { .None } else { .Some(id) }
-    }
+    fn device_list() -> DeviceList { read_devices(handle(cam)) }
     fn select_device_id(id: str) fails { CameraError } {
         let c = handle(cam)
         check(c, CameraSys.select_device_by_id(c, std.bytes.of_str(id)))?
@@ -361,34 +356,48 @@ priv fn last_error(cam: u64) -> str needs { CameraSys } {
     text_of(out, len)
 }
 
-priv fn device_id(cam: u64, index: u32) -> str needs { CameraSys } {
-    let out = Vec.filled<u8>(TEXT_CAP, 0)
-    let len = CameraSys.device_id(cam, index, mut out.view_of_mut())
-    if len > out.len() {
+/// Copied until it fits: the list can grow between two calls, but each copy is of one moment.
+priv fn read_devices(cam: u64) -> DeviceList needs { CameraSys } {
+    let out: Vec<u8> = []
+    let len = CameraSys.copy_devices(cam, mut out.view_of_mut())
+    while len > out.len() {
         out.resize_u8(len, 0)
-        len = CameraSys.device_id(cam, index, mut out.view_of_mut())
+        len = CameraSys.copy_devices(cam, mut out.view_of_mut())
     }
-    text_of(out, len)
+    out.truncate(len)
+    unpack_devices(out)
 }
 
-priv fn active_id(cam: u64) -> str needs { CameraSys } {
-    let out = Vec.filled<u8>(TEXT_CAP, 0)
-    let len = CameraSys.active_device_id(cam, mut out.view_of_mut())
-    if len > out.len() {
-        out.resize_u8(len, 0)
-        len = CameraSys.active_device_id(cam, mut out.view_of_mut())
+/// Reads the layout that `native/camera_bridge.h` gives for `copy_devices`.
+priv fn unpack_devices(packed: Vec<u8>) -> DeviceList {
+    let at: u64 = 0
+    let count = take_u32(packed, mut at)
+    let active = take_u32(packed, mut at)
+    let list = DeviceList {}
+    for i in 0..count {
+        let id = take_text(packed, mut at)
+        let name = take_text(packed, mut at)
+        if i == active { list.active = .Some(id.clone()) }
+        list.devices.push(glance.CameraDevice { id, name })
     }
-    text_of(out, len)
+    list
 }
 
-priv fn device_name(cam: u64, index: u32) -> str needs { CameraSys } {
-    let out = Vec.filled<u8>(TEXT_CAP, 0)
-    let len = CameraSys.device_name(cam, index, mut out.view_of_mut())
-    if len > out.len() {
-        out.resize_u8(len, 0)
-        len = CameraSys.device_name(cam, index, mut out.view_of_mut())
-    }
-    text_of(out, len)
+/// 0 past the end, as for a camera that is not open.
+priv fn take_u32(packed: Vec<u8>, mut at: u64) -> u32 {
+    if packed.len() < at + 4 { return 0 }
+    let value: u32 = 0
+    for i in 0..4u64 { value = value | packed[at + i].to_u32() << (8 * i).to_u32() }
+    at += 4
+    value
+}
+
+priv fn take_text(packed: Vec<u8>, mut at: u64) -> str {
+    let len = take_u32(packed, mut at).to_u64()
+    if packed.len() < at + len { return "" }
+    let text = std.text.from_utf8_lossy(packed[at..at + len])
+    at += len
+    text
 }
 
 // ---- Fake ----
@@ -539,7 +548,7 @@ priv fn FakeCamera.lists(f: FakeCamera, id: str) -> bool {
 
 priv fn FakeCamera.lists_active(f: FakeCamera) -> bool { f.active is .Some(id) && f.lists(id) }
 
-/// The picture on screen is from a camera that is no longer the one in use.
+/// The picture on screen is from a camera, or a run of it, that is over.
 priv fn FakeCamera.change_camera(mut f: FakeCamera) {
     f.epoch = f.epoch + 1
     f.frozen = false
@@ -590,7 +599,7 @@ priv fn FakeCamera.do_capture(mut f: FakeCamera, epoch: u64, aspect: f32) -> Pho
     if f.capture_error is .Some(e) { fail e.clone() }
     let (w, h) = f.dims()
     if w == 0 { fail CameraError.NoFrame }
-    if epoch != f.epoch { fail CameraError.Stale }
+    if epoch != f.epoch || !f.demo && f.session != SESSION_RUNNING { fail CameraError.Stale }
     let (width, height) = crop_to(w, h, aspect)
     let shot = image.Image { w: width, h: height, pixels: f.picture(width, height) }
     let png = try { image.png_encode(shot)? } catch {
@@ -673,8 +682,9 @@ pub layer CameraHost.Fake: CameraHost, CameraFake {
         fake.with_mutex({ mut f => { f.calls.push("open_privacy_settings"); true } })
     }
 
-    fn list_devices() -> Vec<glance.CameraDevice> { fake.with_mutex({ mut f => f.devices.clone() }) }
-    fn active_device_id() -> Option<str> { fake.with_mutex({ mut f => if f.lists_active() { f.active.clone() } else { .None } }) }
+    fn device_list() -> DeviceList {
+        fake.with_mutex({ mut f => DeviceList { devices: f.devices.clone(), active: if f.lists_active() { f.active.clone() } else { .None } } })
+    }
     fn select_device_id(id: str) fails { CameraError } { fake.with_mutex<FakeCamera, Result<(), CameraError>>({ mut f => try f.do_select(id) })? }
     fn refresh_devices() -> u32 {
         fake.with_mutex({ mut f => { f.calls.push("refresh_devices"); f.devices.len().to_u32() } })

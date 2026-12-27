@@ -15,7 +15,7 @@ test "custom timers stay within 1 to 60 seconds" {
 }
 
 test "a countdown shows 3, 2, 1 and is due at 0" {
-    let c = Countdown.new(3, 10 * NS_PER_SEC)
+    let c = Countdown.new(3, 10 * NS_PER_SEC, 1)
     assert c.seconds_left(10 * NS_PER_SEC) == 3
     assert c.seconds_left(10 * NS_PER_SEC + 1) == 3
     assert c.seconds_left(11 * NS_PER_SEC) == 2
@@ -98,7 +98,7 @@ test "the shutter needs a live picture and no photo in progress" {
     s.capturing = true
     assert !s.can_shoot()
     s.capturing = false
-    s.countdown = .Some(Countdown.new(3, s.now_ns))
+    s.countdown = .Some(Countdown.new(3, s.now_ns, 1))
     assert !s.can_shoot()
     assert !AppState.new(0).can_shoot()
 }
@@ -109,10 +109,10 @@ test "Msg and AppState drive a ui.Scene" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_shutter)
     w.input_with(mut s, .Activate { id: ui.key("shutter") }, draw_shutter) { mut s, move msg, move cmds =>
-        if msg is .Shutter { s.effects.push(.CapturePhoto { epoch: 1 }) }
+        if msg is .Shutter { s.effects.push(.CapturePhoto { epoch: 1, aspect: .Fit, view_w: 3.0, view_h: 2.0 }) }
         move cmds
     }
     let work = std.mem.take(mut s.effects)
-    assert work.len() == 1 && work[0] == .CapturePhoto { epoch: 1 }
+    assert work.len() == 1 && work[0] == .CapturePhoto { epoch: 1, aspect: .Fit, view_w: 3.0, view_h: 2.0 }
     assert s.effects.is_empty()
 }

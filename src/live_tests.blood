@@ -10,11 +10,12 @@ fn surface() -> ui.Window needs { ui.WindowHost } {
 
 fn scene() -> ui.Scene<glance.Msg> { ui.Scene.new<glance.Msg>(480.0, 360.0) }
 
-/// Live with one demo picture on screen.
+/// Live with one demo picture on screen, in the window of `scene()`.
 fn started(mut sh: ui.Window) -> Live needs { ui.WindowHost, glance.camera.CameraHost } {
     let l = Live.new(glance.AppState.new(ui.WindowHost.now_ns()), true)
     let opened = try glance.camera.CameraHost.open(true)
     assert opened.is_ok()
+    l.fit(scene().vp())
     begin_camera(mut l)
     next_demo_frame(mut l, mut sh)
     l
@@ -183,7 +184,7 @@ test "the loop sleeps until something is due" {
     assert l.nap_ms(false, T0 + glance.HUD_IDLE_NS - 10 * glance.NS_PER_MS) == 10
     l.advance(T0 + glance.HUD_IDLE_NS, false)
     assert !l.s.hud_visible() && l.nap_ms(false, l.s.now_ns) == IDLE_MS
-    l.s.countdown = .Some(glance.Countdown.new(3, l.s.now_ns))
+    l.s.countdown = .Some(glance.Countdown.new(3, l.s.now_ns, l.s.feed_epoch))
     assert l.nap_ms(false, l.s.now_ns) == FRAME_MS
 }
 
@@ -252,6 +253,62 @@ test "a camera unplugged as the countdown ends takes no photo" {
     }
 }
 
+/// The camera goes and comes back, with a picture, before anyone looks: only the epoch tells.
+fn blink() needs { glance.camera.CameraFake } {
+    glance.camera.CameraFake.camera({ mut f => {
+        f.epoch += 1
+        f.frozen = false
+        f.generation += 1
+        f.events.devices = true
+        f.events.session = true
+        f.events.frame = true
+    } })
+}
+
+test "a camera that went and came back between two turns ends the countdown without a photo" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        // Early in the countdown, and on the very turn that it ends.
+        for left_ms in [2000u64, 0] {
+            let l = started(mut sh)
+            nearly_due(mut l)
+            let old = l.s.feed_epoch
+            l.advance(l.s.now_ns + 3 * glance.NS_PER_SEC - left_ms * glance.NS_PER_MS, false)
+            assert l.s.countdown.is_none() == (left_ms == 0) && l.s.capturing == (left_ms == 0)
+            blink()
+            hear_camera(mut l, mut sh)
+            assert l.s.status is .Live && l.s.feed_epoch > old
+            assert l.s.countdown.is_none() && !l.s.capturing
+            perform_all(mut l, mut w, mut sh)
+            // Long after it would have been due.
+            l.advance(l.s.now_ns + 60 * glance.NS_PER_SEC, false)
+            perform_all(mut l, mut w, mut sh)
+            assert captures() == 0 && l.s.last_photo.is_none()
+            assert !(std.sys.Fs.exists("$HOME/Pictures/Glance")?)
+        }
+    }
+}
+
+test "a freeze ends with the camera that was frozen, also when it is back at once" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        send(mut l, .ToggleFreeze)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.frozen
+        blink()
+        hear_camera(mut l, mut sh)
+        perform_all(mut l, mut w, mut sh)
+        assert !l.s.frozen && l.s.can_shoot()
+        glance.camera.CameraFake.camera({ mut f => { assert !f.frozen } })
+    }
+}
+
 test "after switching cameras the shutter waits for the new camera's first frame" {
     provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
         std.sys.Env.TestControl.set("HOME", HOME)
@@ -274,7 +331,7 @@ test "after switching cameras the shutter waits for the new camera's first frame
         assert l.s.status is .Live && l.s.feed_epoch > old && l.s.can_shoot()
 
         // Were a photo of the old picture still asked for, the camera would refuse it.
-        l.s.effects.push(.CapturePhoto { epoch: old })
+        l.s.effects.push(.CapturePhoto { epoch: old, aspect: .Fill, view_w: 480.0, view_h: 360.0 })
         perform_all(mut l, mut w, mut sh)
         assert l.s.last_photo.is_none() && l.s.toast is .Some(t) && t.kind is .Failure
         assert !(std.sys.Fs.exists("$HOME/Pictures/Glance")?)
@@ -285,22 +342,30 @@ test "after switching cameras the shutter waits for the new camera's first frame
     }
 }
 
-test "cameras that swap places are still chosen by name" {
+test "cameras that swap places are still chosen by id" {
     provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
         let sh = surface()
         defer sh.close()
         let w = scene()
-        let l = started(mut sh)
-        // Asked for by a click on the list as it was; the list has changed by the time it is done.
-        send(mut l, .SelectCamera { id: "fake-1" })
-        glance.camera.CameraFake.camera({ mut f => f.devices = [
-            glance.CameraDevice { id: "new", name: "New" }
-            glance.CameraDevice { id: "fake-1", name: "Spare Camera" }
-            glance.CameraDevice { id: "fake-0", name: "Fake Camera" }
-        ] })
-        perform_all(mut l, mut w, mut sh)
-        hear_camera(mut l, mut sh)
-        assert l.s.active_device == .Some("fake-1") && l.s.active_index() == .Some(1)
+        // The camera asked for is second at first; then it is elsewhere, and another is second.
+        for want in [(["fake-1", "new", "fake-0"], 0u64), (["new", "fake-0", "fake-1"], 2)] {
+            let (order, index) = want
+            glance.camera.CameraFake.camera({ mut f => {
+                f.devices = glance.camera.FakeCamera {}.devices.clone()
+                f.active = .Some("fake-0")
+            } })
+            let l = started(mut sh)
+            assert l.s.devices[1].id == "fake-1"
+            // Asked for by a click on the list as it was; the list has changed by the time it is done.
+            send(mut l, .SelectCamera { id: "fake-1" })
+            glance.camera.CameraFake.camera({ mut f => f.devices = order.to_vec().map({ id => glance.CameraDevice { id: id.clone(), name: "Name of $id" } }) })
+            perform_all(mut l, mut w, mut sh)
+            hear_camera(mut l, mut sh)
+            assert l.s.active_device == .Some("fake-1") && l.s.active_index() == .Some(index)
+            assert l.s.devices[index].name == "Name of fake-1"
+            // The camera itself was switched too, not only what the app says.
+            assert glance.camera.CameraHost.device_list().active == .Some("fake-1")
+        }
     }
 }
 
@@ -325,6 +390,38 @@ test "a photo holds what the window shows" {
             // The same shape, to the pixel.
             assert (thumb.width.to_f32() / thumb.height.to_f32() - width.to_f32() / 720.0).abs() < 0.01
         }
+    }
+}
+
+test "a photo keeps the framing of the moment Space was pressed" {
+    provide { ui.WindowHost, glance.camera.CameraHost.Fake, std.sys.MemFs, std.sys.Env.Test, ui.desktop.Host.Memory, glance.storage.Trash.Folder } {
+        std.sys.Env.TestControl.set("HOME", HOME)
+        let sh = surface()
+        defer sh.close()
+        let w = scene()
+        let l = started(mut sh)
+        paint(mut l, mut w, mut sh)
+        let key = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: 32, b: 0, t_ns: 0 }
+        // Space and A in one batch, first in Fill, then in Fit.
+        for want in [(glance.AspectMode.Fill, 960u32), (glance.AspectMode.Fit, 1280u32)] {
+            let (aspect, width) = want
+            assert l.s.aspect == aspect
+            assert take_input(mut l, mut w, mut sh, [key, ui.engine.HostEvent { a: 97, ..key }])
+            assert l.s.aspect != aspect && l.s.capturing
+            perform_all(mut l, mut w, mut sh)
+            let .Some(photo) = l.s.last_photo.clone() else { assert false; return }
+            let saved = image.png_decode(std.sys.Fs.read(photo.path)?, image.Caps {}, .Libpng)?
+            assert saved.w == width && saved.h == 720 && photo.width == width
+        }
+        // Nor does a new shape of the window change a photo already asked for.
+        assert l.s.aspect is .Fill
+        send(mut l, .Shutter)
+        l.fit(ui.Size { w: 1000.0, h: 400.0 })
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.last_photo is .Some(p) && p.width == 960 && p.height == 720
+        send(mut l, .Shutter)
+        perform_all(mut l, mut w, mut sh)
+        assert l.s.last_photo is .Some(p) && p.width == 1280 && p.height == 512
     }
 }
 

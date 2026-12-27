@@ -56,6 +56,7 @@ pub fn run(demo: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, glance.came
         let n = sh.poll_window(nap, mut ev.view_of_mut(), mut w, ui.OutlineText {})
         if !take_input(mut l, mut w, mut sh, ev[0..n]) { break }
 
+        l.fit(w.vp())
         l.advance(ui.WindowHost.now_ns(), touched(ev))
         hear_camera(mut l, mut sh)
         if wake is .Some(watch) { let _ = watch.rearm() }
@@ -84,6 +85,8 @@ fn paint(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) needs { ui
 /// close.
 fn take_input(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window, ev: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost } {
     for e in ev {
+        // The last event may have resized the window, and a photo has the shape it has now.
+        l.fit(w.vp())
         if is_idle_repeat(e, l.s.timer_draft.editing) { continue }
         // The last event may have opened something that this one is for.
         if w.needs_routes_step() { let _ = w.step_host_with(l, mut sh) { l, mut v => glance.view.draw(l.s, mut v) } }
@@ -153,6 +156,13 @@ fn send(mut l: Live, move msg: glance.Msg) needs { ui.WindowHost } {
     l.dirty = true
 }
 
+/// Notes the size of the window's inside.
+fn Live.fit(mut l: Live, view: ui.Size) {
+    if l.s.view_w == view.w && l.s.view_h == view.h { return }
+    glance.reducer.update(mut l.s, .Resized { w: view.w, h: view.h })
+    l.dirty = true
+}
+
 fn say(mut l: Live, message: str, kind: glance.ToastKind) needs { ui.WindowHost } {
     send(mut l, .ShowToast { message: message.clone(), kind })
 }
@@ -174,10 +184,8 @@ fn begin_camera(mut l: Live) needs { glance.camera.CameraHost, ui.WindowHost } {
 }
 
 fn report_devices(mut l: Live) needs { glance.camera.CameraHost, ui.WindowHost } {
-    send(mut l, .DevicesChanged {
-        devices: glance.camera.CameraHost.list_devices()
-        active: glance.camera.CameraHost.active_device_id()
-    })
+    let now = glance.camera.CameraHost.device_list()
+    send(mut l, .DevicesChanged { devices: now.devices.clone(), active: now.active.clone() })
 }
 
 /// Takes in whatever the camera reported since the last turn.
@@ -243,13 +251,12 @@ fn perform_all(mut l: Live, mut w: ui.Scene<glance.Msg>, mut sh: ui.Window) need
         for effect in move work {
             // The flash is on screen while the photo is encoded.
             if effect is .CapturePhoto { paint(mut l, mut w, mut sh) }
-            perform(mut l, mut sh, w.vp(), effect)
+            perform(mut l, mut sh, effect)
         }
     }
 }
 
-/// `view` is the window's inside, whose shape a photo has in `.Fill`.
-fn perform(mut l: Live, mut sh: ui.Window, view: ui.Size, effect: glance.SideEffect) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Trash } {
+fn perform(mut l: Live, mut sh: ui.Window, effect: glance.SideEffect) needs { ui.WindowHost, ui.desktop.Host, glance.camera.CameraHost, std.sys.Fs, std.sys.Env, glance.storage.Trash } {
     match effect {
         .SetMirrored { on } => {
             glance.camera.CameraHost.set_mirrored(on)
@@ -279,7 +286,7 @@ fn perform(mut l: Live, mut sh: ui.Window, view: ui.Size, effect: glance.SideEff
                 say(mut l, "Open System Settings › Privacy › Camera", .Failure)
             }
         }
-        .CapturePhoto { epoch } => take_photo(mut l, mut sh, epoch, l.s.aspect.crop_aspect(view.w, view.h))
+        .CapturePhoto { epoch, aspect, view_w, view_h } => take_photo(mut l, mut sh, epoch, aspect.crop_aspect(view_w, view_h))
         .PlayShutter => glance.camera.CameraHost.play_shutter_sound()
         .PlayTick => glance.camera.CameraHost.play_tick_sound()
         .Haptic { kind } => { let _ = sh.haptic(kind) }

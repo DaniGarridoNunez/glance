@@ -13,7 +13,7 @@ pub const PANEL_RGB: u32 = 0x121418
 pub const AMBER_RGB: u32 = 0xFFD08A
 /// Frozen.
 pub const ICE_RGB: u32 = 0xB9DDFF
-/// Stop and delete.
+/// Counting down, and delete.
 pub const CRIMSON_RGB: u32 = 0xFF453A
 /// Behind white words, which `CRIMSON_RGB` is too light for.
 pub const CRIMSON_FILL_RGB: u32 = 0xD1261C
@@ -48,13 +48,15 @@ pub const TOOL: f32 = 36.0
 pub const THUMB: f32 = 44.0
 pub const SHUTTER: f32 = 58.0
 pub const SHUTTER_CORE: f32 = 46.0
-pub const SHUTTER_STOP: f32 = 22.0
 pub const CHIP_H: f32 = 28.0
 pub const PILL_H: f32 = 28.0
-pub const DISC: f32 = 120.0
-/// The countdown in a small window: the pill's height, and the ring in it.
-pub const COUNT_PILL_H: f32 = 56.0
-pub const COUNT_RING: f32 = 42.0
+pub const TOAST_H: f32 = 32.0
+/// The space around what is in a card, and between its rows.
+pub const CARD_PAD: f32 = 12.0
+pub const CARD_GAP: f32 = 6.0
+/// The stepper of the custom timer, with the space above it.
+pub const STEPPER_H: f32 = 32.0
+pub const STEPPER_TOP: f32 = 4.0
 
 // ---- Type ----
 
